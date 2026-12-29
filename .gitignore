@@ -1,0 +1,45 @@
+# Local-only build secrets (never commit!)
+.aigirl-updater-token
+*.updater-token
+
+# Build directories and compiled binaries
+/build/
+/build-*/
+/bin/
+/.build-cache/
+/.toolchain/
+
+# Release artifacts (kept locally outside Git history)
+/AIGirlWindowsBuilds/
+/LinuxBuild/
+
+# Promo/auxiliary virtual environments and temporary media
+/promo/
+/.venv-promo/
+/promo/node_modules/
+/promo/out/
+*.tmp
+*.log
+*.bak
+*.swp
+*~
+
+# Compiled objects and native binaries
+*.o
+*.obj
+*.a
+*.so
+*.dll
+*.exe
+*.res
+*.pdb
+*.ilk
+
+# Distribution packages
+*.AppImage
+*.pkg.tar.zst
+*.deb
+*.rpm
+*.zip
+*.tar.gz
+*.zst

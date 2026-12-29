@@ -1,0 +1,285 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Cross-compiles AIGirl for Windows x64 (PE32+, Qt6 6.12, Clang/UCRT) on Linux,
+# verifies every PE DLL dependency, assembles the portable bundle, and builds
+# the 64-bit Unicode NSIS Setup.exe installer + README.md + SHA256SUMS.
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+BUILD_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
+WORKSPACE_ROOT=$(cd -- "$BUILD_ROOT/.." && pwd)
+
+DISPLAY_VERSION=$(sed -n 's/.*set(AIGIRL_DISPLAY_VERSION "\([^"]*\)").*/\1/p' "$BUILD_ROOT/CMakeLists.txt" | head -n1)
+if [ -z "$DISPLAY_VERSION" ]; then
+    DISPLAY_VERSION=$(sed -n 's/^project(ai-girl VERSION \([0-9.]*\).*/v\1/p' "$BUILD_ROOT/CMakeLists.txt" | head -n1)
+fi
+DISPLAY_VERSION="${DISPLAY_VERSION:-v0.1.0-OB}"
+VERSION="${DISPLAY_VERSION#v}"
+FILE_VERSION=$(sed -n 's/^project(ai-girl VERSION \([0-9.]*\).*/\1.0/p' "$BUILD_ROOT/CMakeLists.txt" | head -n1)
+FILE_VERSION="${FILE_VERSION:-0.1.0.0}"
+
+# Output directory (respects existing "releases /Windows " layout if present)
+if [ -n "${1:-}" ]; then
+    OUT_BASE="$1"
+elif [ -d "$WORKSPACE_ROOT/releases /Windows " ]; then
+    OUT_BASE="$WORKSPACE_ROOT/releases /Windows "
+elif [ -d "$WORKSPACE_ROOT/releases/Windows" ]; then
+    OUT_BASE="$WORKSPACE_ROOT/releases/Windows"
+else
+    OUT_BASE="$WORKSPACE_ROOT/releases/Windows"
+fi
+
+CACHE_DIR="${AIGIRL_WIN64_CACHE:-$HOME/.cache/aigirl-win64-sysroot}"
+SYSROOT="$CACHE_DIR/sysroot/clang64"
+TOOLCHAIN_FILE="$CACHE_DIR/toolchain-win64.cmake"
+RUNTIME_DLL_CACHE="$CACHE_DIR/runtime-dlls"
+
+BUNDLE_NAME="aigirl-${VERSION}-windows-x64"
+STAGE_DIR="$OUT_BASE/$BUNDLE_NAME"
+SETUP_NAME="AIGirl-${VERSION}-windows-x64-Setup.exe"
+SETUP_PATH="$OUT_BASE/$SETUP_NAME"
+TMP_BUILD=$(mktemp -d /tmp/aigirl-win64-build-XXXXXX)
+
+cleanup() {
+    rm -rf "$TMP_BUILD"
+}
+trap cleanup EXIT
+
+for req in clang clang++ llvm-windres llvm-strip llvm-readobj cmake ninja wine python3; do
+    if ! command -v "$req" >/dev/null 2>&1; then
+        echo "Error: required host tool '$req' not found in PATH." >&2
+        exit 1
+    fi
+done
+
+if [ ! -f "$TOOLCHAIN_FILE" ] || [ ! -x "$CACHE_DIR/bin/ld.lld" ] || [ ! -f "$SYSROOT/bin/makensis.exe" ]; then
+    echo "Error: Windows x64 cross-compile sysroot is not initialized at $CACHE_DIR." >&2
+    exit 1
+fi
+
+echo "[1/6] Configuring Windows x64 Release cross-build (${DISPLAY_VERSION})..."
+PKG_CONFIG_SYSROOT_DIR="$CACHE_DIR/sysroot" \
+PKG_CONFIG_LIBDIR="$SYSROOT/lib/pkgconfig" \
+cmake -S "$BUILD_ROOT" -B "$TMP_BUILD" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+    -DBUILD_TESTING=OFF \
+    -DAIGIRL_BUILD_DESKTOP=ON \
+    -DAIGIRL_EMBED_UPDATER_TOKEN="${AIGIRL_EMBED_UPDATER_TOKEN:-OFF}" \
+    -DAIGIRL_RUNTIME_DIR="$TMP_BUILD/bin"
+
+echo "[2/6] Compiling Windows x64 binaries (ai-girl.exe, aigirl-monitor.exe, aigirl-codex.exe)..."
+cmake --build "$TMP_BUILD" --target ai-girl aigirl-monitor aigirl-codex
+
+echo "[3/6] Assembling Windows x64 portable bundle in $STAGE_DIR..."
+mkdir -p "$OUT_BASE"
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/assets" "$STAGE_DIR/sounds" "$STAGE_DIR/sprites" \
+         "$STAGE_DIR/plugins/platforms" "$STAGE_DIR/plugins/imageformats" \
+         "$STAGE_DIR/plugins/styles" "$STAGE_DIR/plugins/tls"
+
+for exe_name in ai-girl.exe aigirl-monitor.exe aigirl-codex.exe; do
+    cp -f "$TMP_BUILD/bin/$exe_name" "$STAGE_DIR/$exe_name"
+    llvm-strip --strip-unneeded "$STAGE_DIR/$exe_name" || true
+done
+
+# Copy Qt6 runtime DLLs & plugins from sysroot
+for dll in Qt6Core.dll Qt6Gui.dll Qt6Network.dll Qt6Widgets.dll libc++.dll libsqlite3-0.dll libz-1.dll zlib1.dll; do
+    if [ -f "$SYSROOT/bin/$dll" ]; then
+        cp -f "$SYSROOT/bin/$dll" "$STAGE_DIR/$dll"
+    fi
+done
+
+# Copy Qt6 plugins from sysroot
+QT_PLUGINS="$SYSROOT/share/qt6/plugins"
+cp -f "$QT_PLUGINS/platforms/qwindows.dll" "$STAGE_DIR/plugins/platforms/"
+cp -f "$QT_PLUGINS/styles/qmodernwindowsstyle.dll" "$STAGE_DIR/plugins/styles/"
+for img in qgif.dll qico.dll qjpeg.dll; do
+    [ -f "$QT_PLUGINS/imageformats/$img" ] && cp -f "$QT_PLUGINS/imageformats/$img" "$STAGE_DIR/plugins/imageformats/"
+done
+for tls in qcertonlybackend.dll qschannelbackend.dll; do
+    [ -f "$QT_PLUGINS/tls/$tls" ] && cp -f "$QT_PLUGINS/tls/$tls" "$STAGE_DIR/plugins/tls/"
+done
+
+# Copy transitive third-party runtime DLLs (from sysroot/bin or cached runtime-dlls)
+EXTRA_DLLS=(
+    libb2-1.dll
+    libbrotlicommon.dll
+    libbrotlidec.dll
+    libbz2-1.dll
+    libdouble-conversion.dll
+    libfreetype-6.dll
+    libglib-2.0-0.dll
+    libgraphite2.dll
+    libharfbuzz-0.dll
+    libiconv-2.dll
+    libicudt79.dll
+    libicuin79.dll
+    libicuuc79.dll
+    libintl-8.dll
+    libjpeg-8.dll
+    libmd4c.dll
+    libpcre2-16-0.dll
+    libpcre2-8-0.dll
+    libpng16-16.dll
+    libzstd.dll
+)
+for dll in "${EXTRA_DLLS[@]}"; do
+    if [ -f "$SYSROOT/bin/$dll" ]; then
+        cp -f "$SYSROOT/bin/$dll" "$STAGE_DIR/$dll"
+    elif [ -f "$RUNTIME_DLL_CACHE/$dll" ]; then
+        cp -f "$RUNTIME_DLL_CACHE/$dll" "$STAGE_DIR/$dll"
+    fi
+done
+
+# Runtime assets, icons, quotes, qt.conf, sounds, sprites, VERSION
+cat > "$STAGE_DIR/qt.conf" <<'QTCONF'
+[Paths]
+Prefix = .
+Plugins = plugins
+QTCONF
+
+cp -f "$BUILD_ROOT/assets/themes.json" "$STAGE_DIR/assets/themes.json"
+cp -f "$BUILD_ROOT/assets/models_metadata.json" "$STAGE_DIR/assets/models_metadata.json"
+if [ -d "$BUILD_ROOT/assets/model-icon" ]; then
+    mkdir -p "$STAGE_DIR/assets/model-icon"
+    cp -a "$BUILD_ROOT/assets/model-icon/." "$STAGE_DIR/assets/model-icon/"
+fi
+cp -f "$BUILD_ROOT/assets/icon.ico" "$STAGE_DIR/assets/icon.ico"
+cp -f "$BUILD_ROOT/assets/icon.ico" "$STAGE_DIR/icon.ico"
+if [ -f "$BUILD_ROOT/assets/icon-windows.png" ]; then
+    cp -f "$BUILD_ROOT/assets/icon-windows.png" "$STAGE_DIR/assets/icon.png"
+    cp -f "$BUILD_ROOT/assets/icon-windows.png" "$STAGE_DIR/icon.png"
+else
+    cp -f "$BUILD_ROOT/assets/icon.png" "$STAGE_DIR/assets/icon.png"
+    cp -f "$BUILD_ROOT/assets/icon.png" "$STAGE_DIR/icon.png"
+fi
+cp -f "$BUILD_ROOT/quotes.json" "$STAGE_DIR/quotes.json"
+cp -a "$BUILD_ROOT/sounds/." "$STAGE_DIR/sounds/"
+cp -a "$BUILD_ROOT/sprites/." "$STAGE_DIR/sprites/"
+for doc in LICENSE ASSETS_LICENSE.md TRADEMARKS.md MODDING.md THIRD_PARTY_NOTICES.md; do
+    if [ -f "$BUILD_ROOT/$doc" ]; then
+        cp -f "$BUILD_ROOT/$doc" "$STAGE_DIR/$doc"
+    fi
+done
+printf '%s\n' "$DISPLAY_VERSION" > "$STAGE_DIR/VERSION"
+
+echo "[4/6] Verifying PE32+ binaries and recursive DLL imports..."
+python3 - "$STAGE_DIR" <<'PY'
+import os, subprocess, sys
+
+stage = sys.argv[1]
+bundled = set()
+pe_files = []
+for root, _, files in os.walk(stage):
+    for fn in files:
+        low = fn.lower()
+        full = os.path.join(root, fn)
+        if low.endswith(".dll"):
+            bundled.add(low)
+            pe_files.append(full)
+        elif low.endswith(".exe"):
+            pe_files.append(full)
+
+win_sys_prefixes = (
+    "api-ms-win-", "ext-ms-win-",
+)
+win_sys_dlls = {
+    "advapi32.dll", "authz.dll", "bcrypt.dll", "bcryptprimitives.dll", "cfgmgr32.dll",
+    "comctl32.dll", "comdlg32.dll", "crypt32.dll", "cryptbase.dll", "d3d11.dll",
+    "d3d12.dll", "d3d9.dll", "dnsapi.dll", "dwmapi.dll", "dwrite.dll", "dxgi.dll",
+    "gdi32.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "kernelbase.dll",
+    "mpr.dll", "mscms.dll", "msvcrt.dll", "ncrypt.dll", "netapi32.dll", "ntdll.dll", "ole32.dll",
+    "oleaut32.dll", "opengl32.dll", "powrprof.dll", "psapi.dll", "rpcrt4.dll",
+    "secur32.dll", "setupapi.dll", "shcore.dll", "shell32.dll", "shlwapi.dll",
+    "synchronization.dll", "ucrtbase.dll", "user32.dll", "userenv.dll", "usp10.dll", "uxtheme.dll",
+    "version.dll", "winhttp.dll", "winmm.dll", "winspool.drv", "ws2_32.dll",
+    "wtsapi32.dll", "uiAutomationcore.dll".lower(),
+}
+
+missing = {}
+for pe in sorted(pe_files):
+    out = subprocess.check_output(["llvm-readobj", "--coff-imports", pe], text=True, stderr=subprocess.DEVNULL)
+    for line in out.splitlines():
+        if "Name:" in line:
+            dep = line.split("Name:", 1)[1].strip()
+            low = dep.lower()
+            if low in bundled or low in win_sys_dlls or low.startswith(win_sys_prefixes):
+                continue
+            missing.setdefault(dep, []).append(os.path.relpath(pe, stage))
+
+if missing:
+    print("ERROR: Missing non-system DLL dependencies:", file=sys.stderr)
+    for dep, users in sorted(missing.items()):
+        print(f"  {dep}  (needed by: {', '.join(users[:5])})", file=sys.stderr)
+    sys.exit(1)
+
+print(f"  Verified {len(pe_files)} PE files ({len(bundled)} DLLs bundled) — 0 missing DLL dependencies.")
+PY
+
+echo "[5/6] Building 64-bit Unicode NSIS installer ($SETUP_NAME)..."
+# Stage NSI + clean source path in TMP_BUILD so Wine never trips on trailing spaces in "releases /Windows "
+NSI_WORK="$TMP_BUILD/nsis"
+mkdir -p "$NSI_WORK"
+cp -f "$BUILD_ROOT/scripts/aigirl-windows.nsi" "$NSI_WORK/aigirl-windows.nsi"
+ln -s "$STAGE_DIR" "$NSI_WORK/payload"
+
+(
+    cd "$NSI_WORK"
+    WINEDEBUG=-all wine "$SYSROOT/bin/makensis.exe" \
+        /INPUTCHARSET UTF8 \
+        /DAPP_VERSION="$VERSION" \
+        /DDISPLAY_VERSION="$DISPLAY_VERSION" \
+        /DFILE_VERSION="$FILE_VERSION" \
+        /DSOURCE_DIR="payload" \
+        /DICON_FILE="payload\\icon.ico" \
+        /DOUT_FILE="$SETUP_NAME" \
+        aigirl-windows.nsi
+)
+
+mv -f "$NSI_WORK/$SETUP_NAME" "$SETUP_PATH"
+chmod 0755 "$SETUP_PATH"
+
+echo "[6/6] Writing Windows release README.md and SHA256SUMS..."
+cat > "$OUT_BASE/README.md" <<README_EOF
+# AIGirl \`${DISPLAY_VERSION}\` — Релиз для Windows 10 и 11 (x64)
+
+В этой папке собрана нативная 64-разрядная сборка **AIGirl** (\`PE32+\`, x86-64, Qt6 \`6.12.1\`, Clang/UCRT) со всеми **221 спрайтом** (17 персонажей × 12 поз + 17 карточек \`card.png\`), плавным антиалиасингом спрайтов и карточек, обновлённым просмотром персонажей с метаданными моделей, отслеживанием **Antigravity CLI через PowerShell / Windows Terminal / CMD**, скрытым фоновым запуском служебных команд без всплывающих окон терминала, атомарной защитой от дублирования экземпляров и защитой от повторного открытия после ручного закрытия.
+
+## Содержимое папки
+
+- **\`${SETUP_NAME}\`** — установщик с графическим мастером (русский / английский) и встроенным деинсталлятором **\`Uninstall.exe\`**.
+  - Ставится для текущего пользователя в \`%LOCALAPPDATA%\Programs\AIGirl\` (права администратора не требуются), либо в любую выбранную папку.
+  - Перед обновлением скрыто (без окон консоли) останавливает \`aigirl-monitor.exe\`, затем корректно закрывает \`ai-girl.exe\`, дожидается завершения обоих процессов, очищает устаревшие ключи автозапуска, обновляет файлы и запускает ровно один экземпляр приложения без дублирования.
+  - Создаёт ярлыки в меню «Пуск» (\`AIGirl\`, \`AIGirl (только маскот)\`, \`Удалить AIGirl\`) и опционально на рабочем столе.
+  - По желанию включает автозапуск (\`HKCU\Software\Microsoft\Windows\CurrentVersion\Run\AIGirlMonitor\` → \`aigirl-monitor.exe\`).
+  - Регистрируется в «Параметры → Приложения → Установленные приложения» / «Программы и компоненты» Windows 10 и 11.
+  - При удалении через \`Uninstall.exe\` или Параметры Windows скрыто останавливает \`aigirl-monitor.exe\` и \`ai-girl.exe\`, снимает автозапуск, удаляет ярлыки и файлы (настройки в \`%APPDATA%\aigirl\` предлагает удалить по желанию).
+  - Поддерживает тихую установку (\`/S\`) и тихое удаление (\`Uninstall.exe /S\`).
+- **\`${BUNDLE_NAME}\\\`** — распакованная портативная версия (можно запускать \`ai-girl.exe\` напрямую без установки).
+- **\`SHA256SUMS\`** — контрольные суммы SHA-256.
+
+## Установка и запуск
+
+1. Запустите **\`${SETUP_NAME}\`**.
+   > **Примечание:** сборка не имеет платной цифровой подписи, поэтому Windows SmartScreen может показать предупреждение — нажмите *«Подробнее» → «Выполнить в любом случае»*.
+2. Выберите нужные компоненты (ярлык на рабочем столе, автозапуск).
+3. Нажмите **«Установить»** → **«Готово»**.
+
+## Удаление
+
+- Через **Параметры Windows → Приложения → AIGirl → Удалить**, либо
+- через меню «Пуск» → **AIGirl → Удалить AIGirl**, либо
+- запустив \`%LOCALAPPDATA%\Programs\AIGirl\Uninstall.exe\`.
+
+Подробная техническая документация и список особенностей порта находятся в \`..\..\windows.md\`.
+README_EOF
+
+(cd "$OUT_BASE" && sha256sum "$SETUP_NAME" > SHA256SUMS)
+
+echo ""
+echo "Windows release ready:"
+echo "  Portable:  $STAGE_DIR"
+echo "  Installer: $SETUP_PATH"
+echo "  Checksums: $OUT_BASE/SHA256SUMS"
+ls -lh "$SETUP_PATH" "$STAGE_DIR/ai-girl.exe" "$STAGE_DIR/aigirl-monitor.exe" "$STAGE_DIR/aigirl-codex.exe"

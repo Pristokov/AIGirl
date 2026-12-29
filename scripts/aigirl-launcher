@@ -1,0 +1,102 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Quick action menu for AIGirl using Rofi, Wofi, or Fuzzel.
+SCRIPT_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+if [ -x "$SCRIPT_DIR/ai-girl" ]; then
+    AIGIRL_BIN="$SCRIPT_DIR/ai-girl"
+elif [ -x "$SCRIPT_DIR/../bin/ai-girl" ]; then
+    AIGIRL_BIN="$SCRIPT_DIR/../bin/ai-girl"
+elif command -v ai-girl >/dev/null 2>&1; then
+    AIGIRL_BIN=$(command -v ai-girl)
+else
+    echo "Ошибка: бинарник ai-girl не найден." >&2
+    exit 1
+fi
+
+LAUNCHER=""
+case "${1:-}" in
+    --rofi|rofi) LAUNCHER="rofi" ;;
+    --wofi|wofi) LAUNCHER="wofi" ;;
+    --fuzzel|fuzzel) LAUNCHER="fuzzel" ;;
+    --help|-h)
+        cat <<'EOF'
+Использование: aigirl-launcher [--rofi | --wofi | --fuzzel]
+Открывает меню быстрых действий AIGirl через установленный лаунчер.
+EOF
+        exit 0
+        ;;
+    "")
+        for candidate in fuzzel rofi wofi; do
+            if command -v "$candidate" >/dev/null 2>&1; then
+                LAUNCHER="$candidate"
+                break
+            fi
+        done
+        ;;
+    *)
+        echo "Неизвестный параметр: $1 (используйте --rofi, --wofi или --fuzzel)" >&2
+        exit 1
+        ;;
+esac
+
+if [ -z "$LAUNCHER" ] || ! command -v "$LAUNCHER" >/dev/null 2>&1; then
+    echo "Ошибка: не найден ни один из лаунчеров (rofi, wofi, fuzzel)." >&2
+    exit 1
+fi
+
+MENU_ITEMS=$(cat <<'EOF'
+Открыть панель управления
+Переключить панель управления
+Показать маскота / погладить
+Запустить демонстрацию
+Слой: поверх всех окон
+Слой: под окнами (на обоях)
+Закрыть AIGirl
+EOF
+)
+
+run_menu() {
+    case "$LAUNCHER" in
+        rofi)
+            printf '%s\n' "$MENU_ITEMS" | rofi -dmenu -i -p "AIGirl"
+            ;;
+        wofi)
+            printf '%s\n' "$MENU_ITEMS" | wofi --dmenu --insensitive --prompt "AIGirl"
+            ;;
+        fuzzel)
+            printf '%s\n' "$MENU_ITEMS" | fuzzel --dmenu --prompt "AIGirl: "
+            ;;
+    esac
+}
+
+CHOICE=$(run_menu || true)
+[ -z "$CHOICE" ] && exit 0
+
+case "$CHOICE" in
+    "Открыть панель управления")
+        exec "$AIGIRL_BIN" --welcome
+        ;;
+    "Переключить панель управления")
+        exec "$AIGIRL_BIN" --toggle-panel
+        ;;
+    "Показать маскота / погладить")
+        exec "$AIGIRL_BIN" --no-welcome
+        ;;
+    "Запустить демонстрацию")
+        exec "$AIGIRL_BIN" --demo
+        ;;
+    "Слой: поверх всех окон")
+        "$AIGIRL_BIN" --quit >/dev/null 2>&1 || true
+        sleep 0.2
+        exec "$AIGIRL_BIN" --no-welcome
+        ;;
+    "Слой: под окнами (на обоях)")
+        "$AIGIRL_BIN" --quit >/dev/null 2>&1 || true
+        sleep 0.2
+        exec "$AIGIRL_BIN" --no-welcome --bottom
+        ;;
+    "Закрыть AIGirl")
+        exec "$AIGIRL_BIN" --quit
+        ;;
+esac

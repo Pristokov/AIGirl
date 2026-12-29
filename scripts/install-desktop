@@ -1,0 +1,140 @@
+#!/usr/bin/env bash
+set -euo pipefail
+PROJECT_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)
+
+AUTO_YES=0
+SKIP_DEPS=0
+CHECK_DEPS_ONLY=0
+NO_INSTALL_DEPS=0
+while [ $# -gt 0 ]; do
+    case "$1" in
+        -y|--yes) AUTO_YES=1 ;;
+        --skip-deps) SKIP_DEPS=1 ;;
+        --check-deps) CHECK_DEPS_ONLY=1 ;;
+        --no-install-deps) NO_INSTALL_DEPS=1 ;;
+        -h|--help)
+            cat <<'EOF'
+Установка desktop-записи и иконок AIGirl (из основного билда)
+
+Использование:
+  ./scripts/install-desktop [ПАРАМЕТРЫ]
+
+Параметры:
+  -y, --yes          Автоматически установить недостающие зависимости без вопросов
+  --check-deps       Только проверить дистрибутив и зависимости, ничего не устанавливать
+  --no-install-deps  Только вывести недостающие зависимости и команду установки
+  --skip-deps        Пропустить проверку зависимостей
+  -h, --help         Показать эту справку
+EOF
+            exit 0
+            ;;
+        *)
+            echo "Неизвестный параметр: $1" >&2
+            exit 1
+            ;;
+    esac
+    shift
+done
+
+if [ "$SKIP_DEPS" -eq 0 ] && [ -x "$PROJECT_DIR/scripts/install-deps" ]; then
+    DEPS_ARGS=(--bin-dir "$PROJECT_DIR/bin")
+    [ "$AUTO_YES" -eq 1 ] && DEPS_ARGS+=(--yes)
+    [ "$CHECK_DEPS_ONLY" -eq 1 ] && DEPS_ARGS+=(--check-only)
+    [ "$NO_INSTALL_DEPS" -eq 1 ] && DEPS_ARGS+=(--no-install)
+    "$PROJECT_DIR/scripts/install-deps" "${DEPS_ARGS[@]}"
+    if [ "$CHECK_DEPS_ONLY" -eq 1 ]; then
+        exit 0
+    fi
+fi
+
+SRC_ICON="$PROJECT_DIR/icon.png"
+if [ ! -f "$SRC_ICON" ]; then
+    SRC_ICON="$PROJECT_DIR/assets/icon.png"
+fi
+if [ ! -f "$SRC_ICON" ]; then
+    echo "Error: icon.png not found in $PROJECT_DIR" >&2
+    exit 1
+fi
+
+if [ "$SRC_ICON" = "$PROJECT_DIR/icon.png" ]; then
+    mkdir -p "$PROJECT_DIR/assets"
+    cp -f "$SRC_ICON" "$PROJECT_DIR/assets/icon.png"
+fi
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+ICON_ROOT="$DATA_HOME/icons"
+HICOLOR="$ICON_ROOT/hicolor"
+APPS_DIR="$DATA_HOME/applications"
+APP_DATA="$DATA_HOME/ai-girl"
+
+mkdir -p "$APPS_DIR" "$ICON_ROOT" "$APP_DATA" "$HICOLOR"
+rm -f "$APPS_DIR/aigirl.desktop" 2>/dev/null || true
+
+atomic_install_icon() {
+    local src="$1"
+    local dst="$2"
+    local sz="${3:-}"
+    local dst_dir
+    dst_dir=$(dirname -- "$dst")
+    mkdir -p "$dst_dir"
+    local tmp="$dst_dir/.aigirl-icon-$$.png"
+    if [ -n "$sz" ] && command -v magick >/dev/null 2>&1; then
+        magick "$src" -resize "${sz}x${sz}" "$tmp" 2>/dev/null || cp -f "$src" "$tmp"
+    elif [ -n "$sz" ] && command -v convert >/dev/null 2>&1; then
+        convert "$src" -resize "${sz}x${sz}" "$tmp" 2>/dev/null || cp -f "$src" "$tmp"
+    else
+        cp -f "$src" "$tmp"
+    fi
+    chmod 0644 "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$dst"
+}
+
+atomic_install_icon "$SRC_ICON" "$ICON_ROOT/aigirl.png"
+atomic_install_icon "$SRC_ICON" "$APP_DATA/icon.png"
+
+for sz in 16 24 32 48 64 96 128 256 512; do
+    dir="$HICOLOR/${sz}x${sz}/apps"
+    atomic_install_icon "$SRC_ICON" "$dir/aigirl.png" "$sz"
+    atomic_install_icon "$dir/aigirl.png" "$dir/ai-girl.png"
+    touch "$dir" 2>/dev/null || true
+done
+
+if [ -f "$HICOLOR/index.theme" ]; then
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HICOLOR" >/dev/null 2>&1 || true
+    command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$HICOLOR" >/dev/null 2>&1 || true
+else
+    rm -f "$HICOLOR/icon-theme.cache" 2>/dev/null || true
+fi
+touch "$HICOLOR" "$ICON_ROOT" 2>/dev/null || true
+
+EXEC_BIN="${PROJECT_DIR}/bin/ai-girl"
+ESCAPED_EXEC_BIN="${EXEC_BIN//\\/\\\\}"
+ESCAPED_EXEC_BIN="${ESCAPED_EXEC_BIN//\"/\\\"}"
+ESCAPED_EXEC_BIN="${ESCAPED_EXEC_BIN//\$/\\\$}"
+ESCAPED_EXEC_BIN="${ESCAPED_EXEC_BIN//\`/\\\`}"
+ESCAPED_EXEC_BIN="${ESCAPED_EXEC_BIN//%/%%}"
+
+TMP_DESKTOP="$APPS_DIR/.aigirl.desktop.tmp.$$"
+cat > "$TMP_DESKTOP" <<DESKTOP
+[Desktop Entry]
+Type=Application
+Name=AIGirl
+GenericName=ИИ-компаньон
+Comment=Десктопный компаньон для Codex и Antigravity
+Exec="${ESCAPED_EXEC_BIN}" --welcome
+TryExec=$PROJECT_DIR/bin/ai-girl
+Path=$PROJECT_DIR
+Icon=aigirl
+StartupWMClass=aigirl
+Terminal=false
+Categories=Utility;
+DESKTOP
+chmod 0644 "$TMP_DESKTOP" 2>/dev/null || true
+mv -f "$TMP_DESKTOP" "$APPS_DIR/aigirl.desktop"
+
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+fi
+touch "$APPS_DIR" 2>/dev/null || true
+
+echo "Updated AIGirl desktop entry and Rofi/hicolor icons from $SRC_ICON"

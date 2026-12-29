@@ -1,0 +1,276 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Builds an optimized, stripped Linux release bundle of AIGirl with
+# installer/uninstaller support for Rofi, Wofi, and Fuzzel.
+
+SCRIPT_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+BUILD_ROOT=$(cd -- "$SCRIPT_DIR/.." && pwd)
+WORKSPACE_ROOT=$(cd -- "$BUILD_ROOT/.." && pwd)
+
+DISPLAY_VERSION=$(sed -n 's/.*set(AIGIRL_DISPLAY_VERSION "\([^"]*\)").*/\1/p' "$BUILD_ROOT/CMakeLists.txt" | head -n1)
+if [ -z "$DISPLAY_VERSION" ]; then
+    DISPLAY_VERSION=$(sed -n 's/^project(ai-girl VERSION \([0-9.]*\).*/v\1/p' "$BUILD_ROOT/CMakeLists.txt" | head -n1)
+fi
+DISPLAY_VERSION="${DISPLAY_VERSION:-v0.1.0-OB}"
+VERSION="${DISPLAY_VERSION#v}"
+ARCH=$(uname -m)
+
+# Respect existing releases directory (including user's "releases /Linux" layout if present).
+if [ -n "${1:-}" ]; then
+    OUT_BASE="$1"
+elif [ -d "$WORKSPACE_ROOT/releases /Linux" ]; then
+    OUT_BASE="$WORKSPACE_ROOT/releases /Linux"
+elif [ -d "$WORKSPACE_ROOT/releases/Linux" ]; then
+    OUT_BASE="$WORKSPACE_ROOT/releases/Linux"
+else
+    OUT_BASE="$WORKSPACE_ROOT/releases/Linux"
+fi
+
+BUNDLE_NAME="aigirl-${VERSION}-linux-${ARCH}"
+STAGE_DIR="$OUT_BASE/$BUNDLE_NAME"
+ARCHIVE_PATH="$OUT_BASE/${BUNDLE_NAME}.tar.gz"
+TMP_BUILD=$(mktemp -d /tmp/aigirl-release-build-XXXXXX)
+cleanup() {
+    rm -rf "$TMP_BUILD"
+}
+trap cleanup EXIT
+
+echo "[1/4] Configuring Release build (${DISPLAY_VERSION}, ${ARCH})..."
+cmake -S "$BUILD_ROOT" -B "$TMP_BUILD" -G Ninja \
+    -DCMAKE_BUILD_TYPE=Release \
+    -DBUILD_TESTING=OFF \
+    -DAIGIRL_BUILD_DESKTOP=ON \
+    -DAIGIRL_EMBED_UPDATER_TOKEN="${AIGIRL_EMBED_UPDATER_TOKEN:-OFF}" \
+    -DAIGIRL_RUNTIME_DIR="$TMP_BUILD/bin"
+
+echo "[2/4] Compiling Release binaries..."
+cmake --build "$TMP_BUILD" --target ai-girl aigirl-monitor aigirl-codex
+
+echo "[3/4] Assembling release bundle in $STAGE_DIR..."
+mkdir -p "$OUT_BASE"
+rm -rf "$STAGE_DIR"
+mkdir -p "$STAGE_DIR/bin" "$STAGE_DIR/assets" "$STAGE_DIR/sounds" "$STAGE_DIR/sprites"
+
+# Copy built binaries from the release build tree (or runtime output dir).
+for bin_name in ai-girl aigirl-monitor aigirl-codex; do
+    if [ -x "$TMP_BUILD/bin/$bin_name" ]; then
+        cp -f "$TMP_BUILD/bin/$bin_name" "$STAGE_DIR/bin/$bin_name"
+    else
+        cp -f "$BUILD_ROOT/bin/$bin_name" "$STAGE_DIR/bin/$bin_name"
+    fi
+    if command -v strip >/dev/null 2>&1; then
+        strip --strip-unneeded "$STAGE_DIR/bin/$bin_name" || true
+    fi
+    chmod 0755 "$STAGE_DIR/bin/$bin_name"
+done
+
+# Copy helper scripts & wrappers.
+cp -f "$BUILD_ROOT/scripts/agy-wrapper" "$STAGE_DIR/bin/agy-wrapper"
+cp -f "$BUILD_ROOT/scripts/codex-wrapper" "$STAGE_DIR/bin/codex-wrapper"
+cp -f "$BUILD_ROOT/scripts/aigirl-launcher" "$STAGE_DIR/bin/aigirl-launcher"
+chmod 0755 "$STAGE_DIR/bin/agy-wrapper" "$STAGE_DIR/bin/codex-wrapper" "$STAGE_DIR/bin/aigirl-launcher"
+
+# Copy runtime assets, sprites, sounds, quotes.
+cp -f "$BUILD_ROOT/assets/themes.json" "$STAGE_DIR/assets/themes.json"
+cp -f "$BUILD_ROOT/assets/models_metadata.json" "$STAGE_DIR/assets/models_metadata.json"
+if [ -d "$BUILD_ROOT/assets/model-icon" ]; then
+    mkdir -p "$STAGE_DIR/assets/model-icon"
+    cp -a "$BUILD_ROOT/assets/model-icon/." "$STAGE_DIR/assets/model-icon/"
+fi
+if [ -f "$BUILD_ROOT/assets/icon.png" ]; then
+    cp -f "$BUILD_ROOT/assets/icon.png" "$STAGE_DIR/assets/icon.png"
+    cp -f "$BUILD_ROOT/assets/icon.png" "$STAGE_DIR/icon.png"
+elif [ -f "$BUILD_ROOT/icon.png" ]; then
+    cp -f "$BUILD_ROOT/icon.png" "$STAGE_DIR/assets/icon.png"
+    cp -f "$BUILD_ROOT/icon.png" "$STAGE_DIR/icon.png"
+fi
+cp -f "$BUILD_ROOT/quotes.json" "$STAGE_DIR/quotes.json"
+cp -a "$BUILD_ROOT/sounds/." "$STAGE_DIR/sounds/"
+cp -a "$BUILD_ROOT/sprites/." "$STAGE_DIR/sprites/"
+for doc in LICENSE ASSETS_LICENSE.md TRADEMARKS.md MODDING.md THIRD_PARTY_NOTICES.md; do
+    if [ -f "$BUILD_ROOT/$doc" ]; then
+        cp -f "$BUILD_ROOT/$doc" "$STAGE_DIR/$doc"
+    fi
+done
+
+printf '%s\n' "$DISPLAY_VERSION" > "$STAGE_DIR/VERSION"
+
+# Build standalone release install.sh from scripts/install.sh + embedded scripts/install-deps.
+if [ ! -f "$BUILD_ROOT/scripts/install.sh" ]; then
+    echo "Ошибка: не найден $BUILD_ROOT/scripts/install.sh" >&2
+    exit 1
+fi
+TMP_INSTALL=$(mktemp "$TMP_BUILD/install.sh.XXXXXX")
+while IFS= read -r line || [ -n "$line" ]; do
+    if [ "$line" = "# __AIGIRL_INSTALL_DEPS__" ] && [ -f "$BUILD_ROOT/scripts/install-deps" ]; then
+        sed -e '1{/^#!/d}' -e '/^if \[\[ "\${BASH_SOURCE\[0\]}" == "\${0}" \]\]; then$/,$d' "$BUILD_ROOT/scripts/install-deps"
+    else
+        printf '%s\n' "$line"
+    fi
+done < "$BUILD_ROOT/scripts/install.sh" > "$TMP_INSTALL"
+mv -f "$TMP_INSTALL" "$STAGE_DIR/install.sh"
+chmod 0755 "$STAGE_DIR/install.sh"
+
+# Generate uninstall.sh
+cat > "$STAGE_DIR/uninstall.sh" <<'UNINSTALL_EOF'
+#!/usr/bin/env bash
+set -euo pipefail
+
+DATA_HOME="${XDG_DATA_HOME:-$HOME/.local/share}"
+CACHE_HOME="${XDG_CACHE_HOME:-$HOME/.cache}"
+CONFIG_HOME="${XDG_CONFIG_HOME:-$HOME/.config}"
+
+PREFIX="$DATA_HOME/ai-girl"
+BIN_DIR="$HOME/.local/bin"
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --prefix) shift; PREFIX="${1:-$PREFIX}" ;;
+        --bin-dir) shift; BIN_DIR="${1:-$BIN_DIR}" ;;
+        -h|--help)
+            echo "Использование: ./uninstall.sh [--prefix ДИРЕКТОРИЯ] [--bin-dir ДИРЕКТОРИЯ]"
+            exit 0
+            ;;
+        *) PREFIX="$1" ;;
+    esac
+    shift
+done
+APPS_DIR="$DATA_HOME/applications"
+ICON_ROOT="$DATA_HOME/icons"
+HICOLOR="$ICON_ROOT/hicolor"
+PIXMAPS_DIR="$DATA_HOME/pixmaps"
+
+echo "==> Остановка AIGirl..."
+if [ -x "$BIN_DIR/ai-girl" ]; then
+    "$BIN_DIR/ai-girl" --quit >/dev/null 2>&1 || true
+fi
+
+if command -v systemctl >/dev/null 2>&1 && [ -f "$CONFIG_HOME/systemd/user/aigirl-monitor.service" ]; then
+    systemctl --user disable --now aigirl-monitor.service >/dev/null 2>&1 || true
+    rm -f "$CONFIG_HOME/systemd/user/aigirl-monitor.service"
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+fi
+
+echo "==> Удаление ссылок, desktop-файлов и иконок..."
+rm -f "$BIN_DIR/ai-girl" "$BIN_DIR/aigirl-monitor" "$BIN_DIR/aigirl-codex" "$BIN_DIR/aigirl-launcher"
+rm -f "$APPS_DIR/aigirl.desktop" "$APPS_DIR/aigirl-actions.desktop"
+rm -f "$ICON_ROOT/aigirl.png" "$PIXMAPS_DIR/aigirl.png" "$PIXMAPS_DIR/ai-girl.png"
+for sz in 16 24 32 48 64 96 128 256 512; do
+    rm -f "$HICOLOR/${sz}x${sz}/apps/aigirl.png" "$HICOLOR/${sz}x${sz}/apps/ai-girl.png"
+done
+
+if [ -f "$HICOLOR/index.theme" ]; then
+    command -v gtk-update-icon-cache >/dev/null 2>&1 && gtk-update-icon-cache -f -t "$HICOLOR" >/dev/null 2>&1 || true
+    command -v gtk4-update-icon-cache >/dev/null 2>&1 && gtk4-update-icon-cache -f -t "$HICOLOR" >/dev/null 2>&1 || true
+else
+    rm -f "$HICOLOR/icon-theme.cache" 2>/dev/null || true
+fi
+touch "$HICOLOR" "$ICON_ROOT" "$PIXMAPS_DIR" "$APPS_DIR" 2>/dev/null || true
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database "$APPS_DIR" >/dev/null 2>&1 || true
+fi
+rm -f "$CACHE_HOME/rofi3.druncache" "$CACHE_HOME/rofi-3.druncache" "$CACHE_HOME/wofi-drun" 2>/dev/null || true
+
+# Remove AIGirl PATH block if added by install.sh.
+for rc in "$HOME/.bashrc" "$HOME/.zshrc" "$HOME/.profile" "$CONFIG_HOME/fish/config.fish"; do
+    if [ -f "$rc" ] && grep -qF "# >>> AIGirl PATH >>>" "$rc"; then
+        tmp=$(mktemp)
+        awk '
+            BEGIN { skip = 0 }
+            $0 == "# >>> AIGirl PATH >>>" { skip = 1; next }
+            $0 == "# <<< AIGirl PATH <<<" { skip = 0; next }
+            !skip { print }
+        ' "$rc" > "$tmp"
+        cp -f "$tmp" "$rc"
+        rm -f "$tmp"
+    fi
+done
+
+if [ -d "$PREFIX" ] && [ -f "$PREFIX/bin/ai-girl" ]; then
+    echo "==> Удаление $PREFIX..."
+    rm -rf "$PREFIX"
+fi
+
+echo "AIGirl удалена. Пользовательские настройки в $CONFIG_HOME/aigirl сохранены."
+UNINSTALL_EOF
+chmod 0755 "$STAGE_DIR/uninstall.sh"
+
+# Generate Russian release README.md
+cat > "$STAGE_DIR/README.md" <<README_EOF
+# AIGirl ${DISPLAY_VERSION} (Linux ${ARCH})
+
+Десктопный ИИ-компаньон на Qt6 для **Antigravity** и **Codex** с поддержкой:
+- **Hyprland** (Wayland + LayerShellQt + Lua IPC)
+- **Niri** (Wayland + LayerShellQt + Niri IPC)
+- **Sway** (Wayland + LayerShellQt + i3-IPC)
+- **KDE Plasma** (Wayland LayerShellQt / X11 + XDG GlobalShortcuts Portal)
+- **GNOME** (автоматический XWayland/X11 оверлей + опционально расширение Window Calls + XDG GlobalShortcuts Portal)
+
+## Установка (Rofi, Wofi, Fuzzel)
+
+\`\`\`bash
+./install.sh
+\`\`\`
+
+Скрипт установит файлы в \`~/.local/share/ai-girl\`, создаст команды в \`~/.local/bin\`, установит \`aigirl.desktop\` и иконки во все стандартные каталоги (\`hicolor\`, \`pixmaps\`), а также обновит кеши **Rofi** и **Wofi** (Fuzzel подхватывает новые приложения автоматически).
+
+### Параметры установки
+
+- \`./install.sh -u\` / \`--update\` — обновить уже установленную версию (настройки сохраняются, процессы корректно останавливаются и перезапускаются; обычный \`./install.sh\` также сам распознаёт существующую установку)
+- \`./install.sh --no-restart\` — не перезапускать \`ai-girl\` автоматически после обновления
+- \`./install.sh --rofi\` — установка с фокусом на Rofi
+- \`./install.sh --wofi\` — установка с фокусом на Wofi
+- \`./install.sh --fuzzel\` — установка с фокусом на Fuzzel
+- \`./install.sh --with-autostart\` — также включить фоновый автозапуск \`aigirl-monitor.service\`
+- \`./install.sh --portable\` — не копировать файлы в \`~/.local/share/ai-girl\`, запускать напрямую из распакованной папки
+- \`./install.sh -y\` / \`--yes\` — автоматически установить недостающие системные зависимости без подтверждения
+- \`./install.sh --check-deps\` — только определить дистрибутив и проверить зависимости
+- \`./install.sh --no-install-deps\` — показать недостающие зависимости и команду, не запуская пакетный менеджер
+- \`./install.sh --skip-deps\` — пропустить проверку зависимостей
+- \`./install.sh --no-path\` — не добавлять директорию команд (\`~/.local/bin\`) в \`PATH\` автоматически
+
+Скрипт автоматически добавляет директорию команд (\`~/.local/bin\` или указанную через \`--bin-dir\`) в \`PATH\` в конфигах оболочки (\`~/.bashrc\`, \`~/.zshrc\`, \`~/.config/fish/config.fish\` или \`~/.profile\`), если её там ещё нет. При удалении через \`uninstall.sh\` этот блок аккуратно удаляется.
+
+## Запуск из лаунчеров
+
+- **Rofi**: \`rofi -show drun\` → найти **AIGirl** (или быстрое меню действий: \`aigirl-launcher --rofi\`)
+- **Wofi**: \`wofi --show drun\` → найти **AIGirl** (или \`aigirl-launcher --wofi\`)
+- **Fuzzel**: \`fuzzel\` → найти **AIGirl** (или \`aigirl-launcher --fuzzel\`)
+
+## Мониторинг состояния в терминале
+
+При запуске \`ai-girl\` напрямую из терминала автоматически включается подробный технический лог (с метками времени, цветами, событиями \`INIT\`, \`DISPLAY\`, \`CONFIG\`, \`ENV\`, \`MODEL\`, \`STATE\`, \`SESSION\`, \`LIMITS\`, \`PROCS\`, \`IPC\`, \`CODEX_IPC\`, \`COMPANION\`, \`WATCH\`, \`HOTKEY\`, \`UI\`, \`SHUTDOWN\` и периодическим срезом \`HEALTH\` каждые 5 секунд). При запуске из Rofi/Wofi/Fuzzel или systemd лог автоматически отключён.
+
+- \`ai-girl -v\` / \`--verbose\` / \`--debug\` (или \`AIGIRL_LOG=1\`) — принудительно включить лог (в т.ч. при перенаправлении в файл)
+- \`ai-girl -q\` / \`--quiet\` (или \`AIGIRL_LOG=0\`) — отключить автовывод при запуске из терминала
+- \`NO_COLOR=1 ai-girl\` — отключить ANSI-цвета
+
+## Зависимости
+
+Скрипт \`./install.sh\` сам определяет дистрибутив (\`/etc/os-release\`), проверяет все библиотеки (\`ai-girl\`, \`aigirl-monitor\`, \`aigirl-codex\`), плагины Qt6 (\`qwayland\`, \`qxcb\`, \`layer-shell\`) и аудиоутилиты (\`pw-play\` / \`paplay\`), и предлагает автоматически доустановить недостающие пакеты:
+
+- **Arch Linux** (\`pacman\`): \`sudo pacman -S --needed qt6-base layer-shell-qt sqlite libxcb xcb-util-cursor wayland dbus libglvnd pipewire-audio\`
+- **Fedora** (\`dnf\` / \`rpm-ostree\`): \`sudo dnf install qt6-qtbase qt6-qtbase-gui qt6-qtwayland layer-shell-qt sqlite-libs libxcb xcb-util-cursor wayland-client dbus-libs libglvnd-glx libglvnd-opengl pipewire-utils\`
+- **Debian / Ubuntu** (\`apt-get\`, с учётом \`t64\`): \`sudo apt-get install libqt6widgets6t64 libqt6network6t64 libqt6dbus6t64 qt6-qpa-plugins qt6-wayland liblayershellqtinterface6 layer-shell-qt libsqlite3-0 libxcb1 libxcb-randr0 libxcb-shape0 libxcb-cursor0 libwayland-client0 libdbus-1-3 libglx0 libopengl0 pipewire-bin\`
+- **openSUSE** (\`zypper\`): \`sudo zypper install libQt6Core6 libQt6Gui6 libQt6Widgets6 libQt6Network6 libQt6DBus6 qt6-wayland layer-shell-qt6 libsqlite3-0 libxcb1 libxcb-randr0 libxcb-shape0 libxcb-cursor0 libwayland-client0 libdbus-1-3 libGLX0 libOpenGL0 pipewire-tools\`
+- **Void Linux** (\`xbps-install\`): \`sudo xbps-install -S qt6-base qt6-wayland layer-shell-qt sqlite libxcb xcb-util-cursor wayland dbus libglvnd pipewire\`
+- **Alpine Linux** (\`apk\`): \`sudo apk add qt6-qtbase qt6-qtbase-x11 qt6-qtwayland layer-shell-qt sqlite-libs libxcb xcb-util-cursor wayland-libs-client dbus-libs mesa-gl pipewire-tools\` (для musl требуется \`gcompat\` или сборка из исходников)
+
+## Удаление
+
+\`\`\`bash
+~/.local/share/ai-girl/uninstall.sh
+\`\`\`
+README_EOF
+
+echo "[4/4] Creating release archive and SHA256SUMS..."
+rm -f "$ARCHIVE_PATH" "$OUT_BASE/SHA256SUMS"
+tar -C "$OUT_BASE" -czf "$ARCHIVE_PATH" "$BUNDLE_NAME"
+(cd "$OUT_BASE" && sha256sum "${BUNDLE_NAME}.tar.gz" > SHA256SUMS)
+
+echo ""
+echo "Release ready:"
+echo "  Directory: $STAGE_DIR"
+echo "  Archive:   $ARCHIVE_PATH"
+echo "  Checksums: $OUT_BASE/SHA256SUMS"
+ls -lh "$ARCHIVE_PATH" "$STAGE_DIR/bin/ai-girl" "$STAGE_DIR/bin/aigirl-monitor" "$STAGE_DIR/bin/aigirl-codex"

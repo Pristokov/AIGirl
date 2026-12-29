@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Optional launcher: runs Codex CLI together with AIGirl (--watch).
+set -u
+SCRIPT_PATH=$(readlink -f -- "$0")
+PROJECT_DIR=$(cd -- "$(dirname -- "$SCRIPT_PATH")/.." && pwd)
+REAL_CODEX=${CODEX_CLI_BIN:-}
+
+if [ -z "$REAL_CODEX" ]; then
+    IFS=: read -r -a search_dirs <<< "${PATH:-}"
+    for dir in "${search_dirs[@]}"; do
+        candidate="${dir:-.}/codex"
+        if [ -f "$candidate" ] && [ -x "$candidate" ] && [ "$(readlink -f -- "$candidate")" != "$SCRIPT_PATH" ]; then
+            REAL_CODEX=$candidate
+            break
+        fi
+    done
+fi
+if [ -z "$REAL_CODEX" ] && [ -n "${HOME:-}" ] && [ -f "$HOME/.local/bin/codex-real" ] && [ -x "$HOME/.local/bin/codex-real" ]; then
+    REAL_CODEX="$HOME/.local/bin/codex-real"
+fi
+if [ -z "$REAL_CODEX" ] || [ ! -f "$REAL_CODEX" ] || [ ! -x "$REAL_CODEX" ] || [ "$(readlink -f -- "$REAL_CODEX")" = "$SCRIPT_PATH" ]; then
+    echo 'Codex CLI not found. Set CODEX_CLI_BIN to the actual executable.' >&2
+    exit 1
+fi
+
+for arg in "$@"; do
+    case "$arg" in
+        -h|--help|-v|--version|app-server|exec-server)
+            exec "$REAL_CODEX" "$@" ;;
+    esac
+done
+
+PET_BIN=${AIGIRL_BIN:-"$PROJECT_DIR/bin/ai-girl"}
+if [ -x "$PET_BIN" ]; then
+    (
+        flock -x 9
+        if "$PET_BIN" --status >/dev/null 2>&1; then
+            "$PET_BIN" --watch >/dev/null 2>&1
+        else
+            setsid "$PET_BIN" --watch </dev/null >/dev/null 2>&1 9>&- &
+            for attempt in {1..30}; do
+                "$PET_BIN" --status >/dev/null 2>&1 && break
+                sleep 0.05
+            done
+        fi
+    ) 9>"${XDG_RUNTIME_DIR:-/tmp}/aigirl-launch-$UID.lock"
+fi
+exec "$REAL_CODEX" "$@"

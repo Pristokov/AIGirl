@@ -1,0 +1,26 @@
+{
+  "6.2-sol": {
+    "accent": "#F0A36F", "secondary": "#FFDAB7", "particleStyle": "dots",
+    "tokens": {
+      "background": "#141116", "sidebar": "#1B161D", "surface": "#211A22",
+      "border": "#483039", "accent": "#F0A36F", "accentSecondary": "#FFDAB7",
+      "accentGlow": "#59352E", "particleColor": "#F6CE9F", "gradientStart": "#251B22", "gradientEnd": "#141116"
+    }
+  },
+  "6.2-astra": {
+    "accent": "#B49AFF", "secondary": "#E1D3FF", "particleStyle": "stars",
+    "tokens": {
+      "background": "#12111B", "sidebar": "#191625", "surface": "#201C30",
+      "border": "#413456", "accent": "#B49AFF", "accentSecondary": "#E1D3FF",
+      "accentGlow": "#44326C", "particleColor": "#CAB8FF", "gradientStart": "#242036", "gradientEnd": "#12111B"
+    }
+  },
+  "4-hydrogen": {
+    "accent": "#83D4FF", "secondary": "#D0EEFF", "particleStyle": "orbit",
+    "tokens": {
+      "background": "#101820", "sidebar": "#141F29", "surface": "#1A2734",
+      "border": "#2B4357", "accent": "#83D4FF", "accentSecondary": "#D0EEFF",
+      "accentGlow": "#28516B", "particleColor": "#AFE8FC", "gradientStart": "#1B2A38", "gradientEnd": "#101820"
+    }
+  }
+}

@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Compile the original 512px runtime poses into the 1024px distribution set.
+set -euo pipefail
+source_dir=${1:?Usage: export-sprites SOURCE_DIR OUTPUT_DIR}
+dest=${2:?Missing output directory}
+export MAGICK_THREAD_LIMIT=1
+for path in "$source_dir"/*/*.png; do
+    target="$dest/${path#"$source_dir"/}"
+    mkdir -p "$(dirname "$target")"
+    printf '%s\0%s\0' "$path" "$target"
+done | xargs -0 -n2 -P4 bash -ec '
+    [[ $(magick identify -format "%wx%h" "$1") == 512x512 ]] || { echo "Expected 512px source: $1" >&2; exit 1; }
+    magick "$1" -filter Mitchell -resize 1024x1024 -strip -depth 8 "PNG32:$2"
+' export

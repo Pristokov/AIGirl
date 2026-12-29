@@ -1,0 +1,31 @@
+#!/usr/bin/env bash
+set -eu
+PROJECT_DIR=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")/.." && pwd)
+MONITOR="$PROJECT_DIR/bin/aigirl-monitor"
+if [ ! -x "$MONITOR" ] || [ ! -x "$PROJECT_DIR/bin/ai-girl" ]; then
+    echo 'Build AIGirl before installing autostart.' >&2
+    exit 1
+fi
+mkdir -p "$HOME/.config/systemd/user"
+cat > "$HOME/.config/systemd/user/aigirl-monitor.service" <<UNIT
+[Unit]
+Description=Start AIGirl when Antigravity or Codex IDE/CLI is running
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart="$MONITOR"
+KillMode=process
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+UNIT
+for key in WAYLAND_DISPLAY DISPLAY XDG_CURRENT_DESKTOP XDG_SESSION_DESKTOP HYPRLAND_INSTANCE_SIGNATURE NIRI_SOCKET SWAYSOCK; do
+    if [ -n "${!key:-}" ]; then systemctl --user import-environment "$key"; fi
+done
+systemctl --user daemon-reload
+systemctl --user enable aigirl-monitor.service
+systemctl --user restart aigirl-monitor.service
+echo 'AIGirl process monitor enabled for this session and future logins.'

@@ -1,0 +1,1006 @@
+#!/usr/bin/env bash
+# Distro detection and runtime/build dependency checker & installer for AIGirl.
+# Can be executed directly or sourced/embedded into release install.sh.
+
+AIGIRL_DISTRO_ID=""
+AIGIRL_DISTRO_ID_LIKE=""
+AIGIRL_DISTRO_NAME="Unknown Linux"
+AIGIRL_DISTRO_VERSION=""
+AIGIRL_DISTRO_FAMILY="unknown"
+AIGIRL_PKG_MGR="unknown"
+AIGIRL_IS_MUSL=0
+
+AIGIRL_MISSING_LIBS=()
+AIGIRL_MISSING_PLUGINS=()
+AIGIRL_MISSING_OPTIONAL=()
+AIGIRL_MAPPED_PKGS=()
+AIGIRL_MAPPED_OPT_PKGS=()
+
+aigirl_arr_add_unique() {
+    local arr_name="$1"
+    local val="$2"
+    [ -z "$val" ] && return 0
+    local existing=""
+    eval 'for existing in "${'"$arr_name"'[@]+"${'"$arr_name"'[@]}"}"; do
+        if [ "$existing" = "$val" ]; then
+            return 0
+        fi
+    done'
+    eval "$arr_name"+='("$val")'
+}
+
+aigirl_detect_distro() {
+    AIGIRL_DISTRO_ID=""
+    AIGIRL_DISTRO_ID_LIKE=""
+    AIGIRL_DISTRO_NAME="Unknown Linux"
+    AIGIRL_DISTRO_VERSION=""
+    AIGIRL_DISTRO_FAMILY="unknown"
+    AIGIRL_PKG_MGR="unknown"
+    AIGIRL_IS_MUSL=0
+
+    local os_release="${AIGIRL_OS_RELEASE:-/etc/os-release}"
+    if [ ! -r "$os_release" ] && [ -r /usr/lib/os-release ]; then
+        os_release="/usr/lib/os-release"
+    fi
+
+    if [ -r "$os_release" ]; then
+        local line key val
+        while IFS= read -r line || [ -n "$line" ]; do
+            line="${line%$'\r'}"
+            case "$line" in
+                ""|\#*) continue ;;
+            esac
+            key="${line%%=*}"
+            val="${line#*=}"
+            val="${val#\"}"
+            val="${val%\"}"
+            val="${val#\'}"
+            val="${val%\'}"
+            case "$key" in
+                ID) AIGIRL_DISTRO_ID="${val,,}" ;;
+                ID_LIKE) AIGIRL_DISTRO_ID_LIKE="${val,,}" ;;
+                PRETTY_NAME) AIGIRL_DISTRO_NAME="$val" ;;
+                NAME) [ "$AIGIRL_DISTRO_NAME" = "Unknown Linux" ] && AIGIRL_DISTRO_NAME="$val" ;;
+                VERSION_ID) AIGIRL_DISTRO_VERSION="$val" ;;
+            esac
+        done < "$os_release"
+    elif command -v lsb_release >/dev/null 2>&1; then
+        AIGIRL_DISTRO_ID="$(lsb_release -is 2>/dev/null | tr '[:upper:]' '[:lower:]' || true)"
+        AIGIRL_DISTRO_NAME="$(lsb_release -ds 2>/dev/null || echo "Unknown Linux")"
+        AIGIRL_DISTRO_VERSION="$(lsb_release -rs 2>/dev/null || true)"
+    fi
+
+    local match_tokens=" ${AIGIRL_DISTRO_ID} ${AIGIRL_DISTRO_ID_LIKE} "
+    case "$match_tokens" in
+        *" arch "*|*" archlinux "*|*" manjaro "*|*" endeavouros "*|*" cachyos "*|*" garuda "*|*" arcolinux "*|*" artix "*|*" blackarch "*|*" steamos "*)
+            AIGIRL_DISTRO_FAMILY="arch"
+            AIGIRL_PKG_MGR="pacman"
+            ;;
+        *" fedora "*|*" nobara "*|*" bazzite "*|*" rhel "*|*" centos "*|*" almalinux "*|*" rocky "*)
+            AIGIRL_DISTRO_FAMILY="fedora"
+            if [ -e /run/ostree-booted ] && command -v rpm-ostree >/dev/null 2>&1; then
+                AIGIRL_PKG_MGR="rpm-ostree"
+            else
+                AIGIRL_PKG_MGR="dnf"
+            fi
+            ;;
+        *" debian "*|*" ubuntu "*|*" linuxmint "*|*" pop "*|*" elementary "*|*" zorin "*|*" kali "*|*" raspbian "*|*" mx "*|*" neon "*|*" deepin "*|*" parrot "*)
+            AIGIRL_DISTRO_FAMILY="debian"
+            AIGIRL_PKG_MGR="apt-get"
+            ;;
+        *" opensuse-tumbleweed "*|*" opensuse-leap "*|*" opensuse "*|*" suse "*|*" sles "*)
+            AIGIRL_DISTRO_FAMILY="opensuse"
+            AIGIRL_PKG_MGR="zypper"
+            ;;
+        *" void "*)
+            AIGIRL_DISTRO_FAMILY="void"
+            AIGIRL_PKG_MGR="xbps-install"
+            ;;
+        *" alpine "*)
+            AIGIRL_DISTRO_FAMILY="alpine"
+            AIGIRL_PKG_MGR="apk"
+            ;;
+        *" gentoo "*)
+            AIGIRL_DISTRO_FAMILY="gentoo"
+            AIGIRL_PKG_MGR="emerge"
+            ;;
+        *" nixos "*)
+            AIGIRL_DISTRO_FAMILY="nixos"
+            AIGIRL_PKG_MGR="nix"
+            ;;
+    esac
+
+    # Fallback by available package manager if os-release didn't match a known ID.
+    if [ "$AIGIRL_DISTRO_FAMILY" = "unknown" ] && [ -z "${AIGIRL_OS_RELEASE:-}" ]; then
+        if command -v pacman >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="arch"; AIGIRL_PKG_MGR="pacman"
+        elif [ -e /run/ostree-booted ] && command -v rpm-ostree >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="fedora"; AIGIRL_PKG_MGR="rpm-ostree"
+        elif command -v dnf >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="fedora"; AIGIRL_PKG_MGR="dnf"
+        elif command -v apt-get >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="debian"; AIGIRL_PKG_MGR="apt-get"
+        elif command -v zypper >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="opensuse"; AIGIRL_PKG_MGR="zypper"
+        elif command -v xbps-install >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="void"; AIGIRL_PKG_MGR="xbps-install"
+        elif command -v apk >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="alpine"; AIGIRL_PKG_MGR="apk"
+        elif command -v emerge >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="gentoo"; AIGIRL_PKG_MGR="emerge"
+        elif command -v nix-env >/dev/null 2>&1; then
+            AIGIRL_DISTRO_FAMILY="nixos"; AIGIRL_PKG_MGR="nix"
+        fi
+    fi
+
+    # Detect musl libc (prebuilt glibc release binaries need glibc or rebuilding from source).
+    if command -v ldd >/dev/null 2>&1; then
+        if LC_ALL=C ldd --version 2>&1 | grep -qi "musl"; then
+            AIGIRL_IS_MUSL=1
+        fi
+    fi
+    if [ "$AIGIRL_IS_MUSL" -eq 0 ] && [ "$AIGIRL_DISTRO_FAMILY" = "alpine" ]; then
+        AIGIRL_IS_MUSL=1
+    fi
+}
+
+aigirl_pkg_available() {
+    local pkg="$1"
+    case "$AIGIRL_PKG_MGR" in
+        apt-get)
+            command -v apt-cache >/dev/null 2>&1 || return 1
+            local cand
+            cand=$(LC_ALL=C apt-cache policy "$pkg" 2>/dev/null | sed -n 's/^[[:space:]]*Candidate:[[:space:]]*//p' | head -n1 || true)
+            [ -n "$cand" ] && [ "$cand" != "(none)" ]
+            ;;
+        pacman)
+            command -v pacman >/dev/null 2>&1 || return 1
+            pacman -Si "$pkg" >/dev/null 2>&1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+}
+
+aigirl_pick_pkg() {
+    local fallback="$1"
+    local candidate
+    for candidate in "$@"; do
+        if aigirl_pkg_available "$candidate"; then
+            printf '%s' "$candidate"
+            return 0
+        fi
+    done
+    printf '%s' "$fallback"
+}
+
+aigirl_find_qt6_plugins_dir() {
+    local dir=""
+    local tool
+    for tool in qtpaths6 qtpaths qmake6; do
+        if command -v "$tool" >/dev/null 2>&1; then
+            if [ "$tool" = "qmake6" ]; then
+                dir=$("$tool" -query QT_INSTALL_PLUGINS 2>/dev/null || true)
+            else
+                dir=$("$tool" --query QT_INSTALL_PLUGINS 2>/dev/null || true)
+            fi
+            if [ -n "$dir" ] && [ -d "$dir" ]; then
+                printf '%s' "$dir"
+                return 0
+            fi
+        fi
+    done
+
+    local arch_dir
+    arch_dir=$(uname -m 2>/dev/null || true)
+    for dir in \
+        /usr/lib/qt6/plugins \
+        /usr/lib64/qt6/plugins \
+        /usr/lib/x86_64-linux-gnu/qt6/plugins \
+        /usr/lib/aarch64-linux-gnu/qt6/plugins \
+        ${arch_dir:+"/usr/lib/${arch_dir}-linux-gnu/qt6/plugins"} \
+        /usr/lib/qt/plugins; do
+        if [ -d "$dir" ]; then
+            printf '%s' "$dir"
+            return 0
+        fi
+    done
+    return 1
+}
+
+aigirl_scan_ldd_file() {
+    local target="$1"
+    [ -e "$target" ] || return 0
+    command -v ldd >/dev/null 2>&1 || return 0
+    local line lib
+    while IFS= read -r line; do
+        case "$line" in
+            *"=> not found"*)
+                lib="${line%%=>*}"
+                lib="${lib#"${lib%%[![:space:]]*}"}"
+                lib="${lib%"${lib##*[![:space:]]}"}"
+                aigirl_arr_add_unique AIGIRL_MISSING_LIBS "$lib"
+                ;;
+        esac
+    done < <(LC_ALL=C ldd "$target" 2>/dev/null || true)
+}
+
+aigirl_collect_missing_runtime_deps() {
+    local bin_dir="$1"
+    local launcher_pref="${2:-all}"
+
+    AIGIRL_MISSING_LIBS=()
+    AIGIRL_MISSING_PLUGINS=()
+    AIGIRL_MISSING_OPTIONAL=()
+
+    local bin
+    for bin in ai-girl aigirl-monitor aigirl-codex; do
+        if [ -x "$bin_dir/$bin" ]; then
+            aigirl_scan_ldd_file "$bin_dir/$bin"
+        fi
+    done
+
+    local plugins_dir=""
+    plugins_dir=$(aigirl_find_qt6_plugins_dir || true)
+
+    local has_wayland_plugin=0
+    local has_xcb_plugin=0
+    local has_layershell_plugin=0
+
+    if [ -n "$plugins_dir" ]; then
+        if [ -f "$plugins_dir/platforms/libqwayland.so" ]; then
+            has_wayland_plugin=1
+            aigirl_scan_ldd_file "$plugins_dir/platforms/libqwayland.so"
+        elif [ -f "$plugins_dir/platforms/libqwayland-generic.so" ]; then
+            has_wayland_plugin=1
+            aigirl_scan_ldd_file "$plugins_dir/platforms/libqwayland-generic.so"
+        fi
+        if [ -f "$plugins_dir/platforms/libqxcb.so" ]; then
+            has_xcb_plugin=1
+            aigirl_scan_ldd_file "$plugins_dir/platforms/libqxcb.so"
+        fi
+        if [ -f "$plugins_dir/wayland-shell-integration/liblayer-shell.so" ]; then
+            has_layershell_plugin=1
+            aigirl_scan_ldd_file "$plugins_dir/wayland-shell-integration/liblayer-shell.so"
+        fi
+    fi
+
+    [ "$has_wayland_plugin" -eq 0 ] && aigirl_arr_add_unique AIGIRL_MISSING_PLUGINS "qt6-plugin-wayland"
+    [ "$has_xcb_plugin" -eq 0 ] && aigirl_arr_add_unique AIGIRL_MISSING_PLUGINS "qt6-plugin-xcb"
+    [ "$has_layershell_plugin" -eq 0 ] && aigirl_arr_add_unique AIGIRL_MISSING_PLUGINS "layer-shell-qt-plugin"
+
+    # Audio playback uses pw-play (PipeWire) or paplay (PulseAudio).
+    if ! command -v pw-play >/dev/null 2>&1 && ! command -v paplay >/dev/null 2>&1; then
+        aigirl_arr_add_unique AIGIRL_MISSING_OPTIONAL "audio"
+    fi
+
+    # Check requested launcher only when explicitly chosen.
+    case "$launcher_pref" in
+        rofi|wofi|fuzzel)
+            if ! command -v "$launcher_pref" >/dev/null 2>&1; then
+                aigirl_arr_add_unique AIGIRL_MISSING_OPTIONAL "launcher:$launcher_pref"
+            fi
+            ;;
+    esac
+}
+
+aigirl_map_token_to_pkgs() {
+    local token="$1"
+    local family="$2"
+    local target_arr="$3"
+
+    case "$family" in
+        arch)
+            case "$token" in
+                libQt6Core.so.*|libQt6Gui.so.*|libQt6Widgets.so.*|libQt6Network.so.*|libQt6DBus.so.*|qt6-plugin-xcb)
+                    aigirl_arr_add_unique "$target_arr" "qt6-base" ;;
+                libQt6WaylandClient.so.*|qt6-plugin-wayland)
+                    if aigirl_pkg_available qt6-wayland; then
+                        aigirl_arr_add_unique "$target_arr" "qt6-wayland"
+                    else
+                        aigirl_arr_add_unique "$target_arr" "qt6-base"
+                    fi
+                    ;;
+                libLayerShellQtInterface.so.*|layer-shell-qt-plugin)
+                    aigirl_arr_add_unique "$target_arr" "layer-shell-qt" ;;
+                libsqlite3.so.*)
+                    aigirl_arr_add_unique "$target_arr" "sqlite" ;;
+                libxcb.so.*|libxcb-randr.so.*|libxcb-shape.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb" ;;
+                libxcb-cursor.so.*)
+                    aigirl_arr_add_unique "$target_arr" "xcb-util-cursor" ;;
+                libwayland-client.so.*)
+                    aigirl_arr_add_unique "$target_arr" "wayland" ;;
+                libdbus-1.so.*)
+                    aigirl_arr_add_unique "$target_arr" "dbus" ;;
+                libGLX.so.*|libOpenGL.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libglvnd" ;;
+                libxkbcommon.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxkbcommon" ;;
+                audio)
+                    aigirl_arr_add_unique "$target_arr" "pipewire-audio" ;;
+                launcher:rofi)
+                    aigirl_arr_add_unique "$target_arr" "rofi" ;;
+                launcher:wofi)
+                    aigirl_arr_add_unique "$target_arr" "wofi" ;;
+                launcher:fuzzel)
+                    aigirl_arr_add_unique "$target_arr" "fuzzel" ;;
+            esac
+            ;;
+        fedora)
+            case "$token" in
+                libQt6Core.so.*|libQt6Network.so.*|libQt6DBus.so.*)
+                    aigirl_arr_add_unique "$target_arr" "qt6-qtbase" ;;
+                libQt6Gui.so.*|libQt6Widgets.so.*|qt6-plugin-xcb)
+                    aigirl_arr_add_unique "$target_arr" "qt6-qtbase-gui" ;;
+                libQt6WaylandClient.so.*|qt6-plugin-wayland)
+                    aigirl_arr_add_unique "$target_arr" "qt6-qtwayland" ;;
+                libLayerShellQtInterface.so.*|layer-shell-qt-plugin)
+                    aigirl_arr_add_unique "$target_arr" "layer-shell-qt" ;;
+                libsqlite3.so.*)
+                    aigirl_arr_add_unique "$target_arr" "sqlite-libs" ;;
+                libxcb.so.*|libxcb-randr.so.*|libxcb-shape.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb" ;;
+                libxcb-cursor.so.*)
+                    aigirl_arr_add_unique "$target_arr" "xcb-util-cursor" ;;
+                libwayland-client.so.*)
+                    aigirl_arr_add_unique "$target_arr" "wayland-client" ;;
+                libdbus-1.so.*)
+                    aigirl_arr_add_unique "$target_arr" "dbus-libs" ;;
+                libGLX.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libglvnd-glx" ;;
+                libOpenGL.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libglvnd-opengl" ;;
+                libxkbcommon.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxkbcommon" ;;
+                audio)
+                    aigirl_arr_add_unique "$target_arr" "pipewire-utils" ;;
+                launcher:rofi)
+                    aigirl_arr_add_unique "$target_arr" "rofi" ;;
+                launcher:wofi)
+                    aigirl_arr_add_unique "$target_arr" "wofi" ;;
+                launcher:fuzzel)
+                    aigirl_arr_add_unique "$target_arr" "fuzzel" ;;
+            esac
+            ;;
+        debian)
+            case "$token" in
+                libQt6Core.so.*)
+                    aigirl_arr_add_unique "$target_arr" "$(aigirl_pick_pkg libqt6core6t64 libqt6core6)" ;;
+                libQt6Gui.so.*)
+                    aigirl_arr_add_unique "$target_arr" "$(aigirl_pick_pkg libqt6gui6t64 libqt6gui6)" ;;
+                libQt6Widgets.so.*)
+                    aigirl_arr_add_unique "$target_arr" "$(aigirl_pick_pkg libqt6widgets6t64 libqt6widgets6)" ;;
+                libQt6Network.so.*)
+                    aigirl_arr_add_unique "$target_arr" "$(aigirl_pick_pkg libqt6network6t64 libqt6network6)" ;;
+                libQt6DBus.so.*)
+                    aigirl_arr_add_unique "$target_arr" "$(aigirl_pick_pkg libqt6dbus6t64 libqt6dbus6)" ;;
+                qt6-plugin-xcb)
+                    aigirl_arr_add_unique "$target_arr" "qt6-qpa-plugins" ;;
+                libQt6WaylandClient.so.*|qt6-plugin-wayland)
+                    aigirl_arr_add_unique "$target_arr" "qt6-wayland" ;;
+                libLayerShellQtInterface.so.*)
+                    aigirl_arr_add_unique "$target_arr" "liblayershellqtinterface6" ;;
+                layer-shell-qt-plugin)
+                    if aigirl_pkg_available layer-shell-qt; then
+                        aigirl_arr_add_unique "$target_arr" "layer-shell-qt"
+                    else
+                        aigirl_arr_add_unique "$target_arr" "liblayershellqtinterface6"
+                    fi
+                    ;;
+                libsqlite3.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libsqlite3-0" ;;
+                libxcb.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb1" ;;
+                libxcb-randr.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb-randr0" ;;
+                libxcb-shape.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb-shape0" ;;
+                libxcb-cursor.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb-cursor0" ;;
+                libwayland-client.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libwayland-client0" ;;
+                libdbus-1.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libdbus-1-3" ;;
+                libGLX.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libglx0" ;;
+                libOpenGL.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libopengl0" ;;
+                libxkbcommon.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxkbcommon0" ;;
+                audio)
+                    aigirl_arr_add_unique "$target_arr" "pipewire-bin" ;;
+                launcher:rofi)
+                    aigirl_arr_add_unique "$target_arr" "rofi" ;;
+                launcher:wofi)
+                    aigirl_arr_add_unique "$target_arr" "wofi" ;;
+                launcher:fuzzel)
+                    aigirl_arr_add_unique "$target_arr" "fuzzel" ;;
+            esac
+            ;;
+        opensuse)
+            case "$token" in
+                libQt6Core.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libQt6Core6" ;;
+                libQt6Gui.so.*|qt6-plugin-xcb)
+                    aigirl_arr_add_unique "$target_arr" "libQt6Gui6" ;;
+                libQt6Widgets.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libQt6Widgets6" ;;
+                libQt6Network.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libQt6Network6" ;;
+                libQt6DBus.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libQt6DBus6" ;;
+                libQt6WaylandClient.so.*|qt6-plugin-wayland)
+                    aigirl_arr_add_unique "$target_arr" "qt6-wayland" ;;
+                libLayerShellQtInterface.so.*|layer-shell-qt-plugin)
+                    aigirl_arr_add_unique "$target_arr" "layer-shell-qt6" ;;
+                libsqlite3.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libsqlite3-0" ;;
+                libxcb.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb1" ;;
+                libxcb-randr.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb-randr0" ;;
+                libxcb-shape.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb-shape0" ;;
+                libxcb-cursor.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb-cursor0" ;;
+                libwayland-client.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libwayland-client0" ;;
+                libdbus-1.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libdbus-1-3" ;;
+                libGLX.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libGLX0" ;;
+                libOpenGL.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libOpenGL0" ;;
+                libxkbcommon.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxkbcommon0" ;;
+                audio)
+                    aigirl_arr_add_unique "$target_arr" "pipewire-tools" ;;
+                launcher:rofi)
+                    aigirl_arr_add_unique "$target_arr" "rofi" ;;
+                launcher:wofi)
+                    aigirl_arr_add_unique "$target_arr" "wofi" ;;
+                launcher:fuzzel)
+                    aigirl_arr_add_unique "$target_arr" "fuzzel" ;;
+            esac
+            ;;
+        void)
+            case "$token" in
+                libQt6Core.so.*|libQt6Gui.so.*|libQt6Widgets.so.*|libQt6Network.so.*|libQt6DBus.so.*|qt6-plugin-xcb)
+                    aigirl_arr_add_unique "$target_arr" "qt6-base" ;;
+                libQt6WaylandClient.so.*|qt6-plugin-wayland)
+                    aigirl_arr_add_unique "$target_arr" "qt6-wayland" ;;
+                libLayerShellQtInterface.so.*|layer-shell-qt-plugin)
+                    aigirl_arr_add_unique "$target_arr" "layer-shell-qt" ;;
+                libsqlite3.so.*)
+                    aigirl_arr_add_unique "$target_arr" "sqlite" ;;
+                libxcb.so.*|libxcb-randr.so.*|libxcb-shape.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb" ;;
+                libxcb-cursor.so.*)
+                    aigirl_arr_add_unique "$target_arr" "xcb-util-cursor" ;;
+                libwayland-client.so.*)
+                    aigirl_arr_add_unique "$target_arr" "wayland" ;;
+                libdbus-1.so.*)
+                    aigirl_arr_add_unique "$target_arr" "dbus" ;;
+                libGLX.so.*|libOpenGL.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libglvnd" ;;
+                libxkbcommon.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxkbcommon" ;;
+                audio)
+                    aigirl_arr_add_unique "$target_arr" "pipewire" ;;
+                launcher:rofi)
+                    aigirl_arr_add_unique "$target_arr" "rofi" ;;
+                launcher:wofi)
+                    aigirl_arr_add_unique "$target_arr" "wofi" ;;
+                launcher:fuzzel)
+                    aigirl_arr_add_unique "$target_arr" "fuzzel" ;;
+            esac
+            ;;
+        alpine)
+            case "$token" in
+                libQt6Core.so.*|libQt6Gui.so.*|libQt6Widgets.so.*|libQt6Network.so.*|libQt6DBus.so.*)
+                    aigirl_arr_add_unique "$target_arr" "qt6-qtbase" ;;
+                qt6-plugin-xcb)
+                    aigirl_arr_add_unique "$target_arr" "qt6-qtbase-x11" ;;
+                libQt6WaylandClient.so.*|qt6-plugin-wayland)
+                    aigirl_arr_add_unique "$target_arr" "qt6-qtwayland" ;;
+                libLayerShellQtInterface.so.*|layer-shell-qt-plugin)
+                    aigirl_arr_add_unique "$target_arr" "layer-shell-qt" ;;
+                libsqlite3.so.*)
+                    aigirl_arr_add_unique "$target_arr" "sqlite-libs" ;;
+                libxcb.so.*|libxcb-randr.so.*|libxcb-shape.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxcb" ;;
+                libxcb-cursor.so.*)
+                    aigirl_arr_add_unique "$target_arr" "xcb-util-cursor" ;;
+                libwayland-client.so.*)
+                    aigirl_arr_add_unique "$target_arr" "wayland-libs-client" ;;
+                libdbus-1.so.*)
+                    aigirl_arr_add_unique "$target_arr" "dbus-libs" ;;
+                libGLX.so.*|libOpenGL.so.*)
+                    aigirl_arr_add_unique "$target_arr" "mesa-gl" ;;
+                libxkbcommon.so.*)
+                    aigirl_arr_add_unique "$target_arr" "libxkbcommon" ;;
+                audio)
+                    aigirl_arr_add_unique "$target_arr" "pipewire-tools" ;;
+                launcher:rofi)
+                    aigirl_arr_add_unique "$target_arr" "rofi" ;;
+                launcher:wofi)
+                    aigirl_arr_add_unique "$target_arr" "wofi" ;;
+                launcher:fuzzel)
+                    aigirl_arr_add_unique "$target_arr" "fuzzel" ;;
+            esac
+            ;;
+    esac
+}
+
+aigirl_map_runtime_packages() {
+    local family="$1"
+    AIGIRL_MAPPED_PKGS=()
+    AIGIRL_MAPPED_OPT_PKGS=()
+
+    local item
+    for item in "${AIGIRL_MISSING_LIBS[@]+"${AIGIRL_MISSING_LIBS[@]}"}"; do
+        aigirl_map_token_to_pkgs "$item" "$family" AIGIRL_MAPPED_PKGS
+    done
+    for item in "${AIGIRL_MISSING_PLUGINS[@]+"${AIGIRL_MISSING_PLUGINS[@]}"}"; do
+        aigirl_map_token_to_pkgs "$item" "$family" AIGIRL_MAPPED_PKGS
+    done
+    for item in "${AIGIRL_MISSING_OPTIONAL[@]+"${AIGIRL_MISSING_OPTIONAL[@]}"}"; do
+        aigirl_map_token_to_pkgs "$item" "$family" AIGIRL_MAPPED_OPT_PKGS
+    done
+}
+
+aigirl_build_packages_for_family() {
+    local family="$1"
+    case "$family" in
+        arch)
+            echo "cmake ninja pkgconf gcc qt6-base layer-shell-qt sqlite nlohmann-json libxcb wayland dbus libglvnd" ;;
+        fedora)
+            echo "cmake ninja-build pkgconf-pkg-config gcc-c++ qt6-qtbase-devel qt6-qtwayland layer-shell-qt-devel sqlite-devel json-devel libxcb-devel wayland-devel dbus-devel libglvnd-devel" ;;
+        debian)
+            echo "cmake ninja-build pkg-config g++ qt6-base-dev qt6-base-dev-tools qt6-wayland liblayershellqtinterface-dev layer-shell-qt libsqlite3-dev nlohmann-json3-dev libxcb1-dev libxcb-randr0-dev libxcb-shape0-dev libwayland-dev libdbus-1-dev libgl-dev" ;;
+        opensuse)
+            echo "cmake ninja pkg-config gcc-c++ qt6-base-devel qt6-wayland layer-shell-qt6-devel sqlite3-devel nlohmann_json-devel libxcb-devel wayland-devel dbus-1-devel Mesa-libGL-devel" ;;
+        void)
+            echo "cmake ninja pkg-config gcc qt6-base-devel qt6-wayland layer-shell-qt-devel sqlite-devel nlohmann-json libxcb-devel wayland-devel dbus-devel libglvnd-devel" ;;
+        alpine)
+            echo "cmake ninja pkgconf g++ qt6-qtbase-dev qt6-qtwayland-dev layer-shell-qt-dev sqlite-dev nlohmann-json libxcb-dev wayland-dev dbus-dev mesa-dev" ;;
+        *)
+            echo "" ;;
+    esac
+}
+
+aigirl_format_install_cmd() {
+    local pkg_mgr="$1"
+    local yes_flag="$2"
+    shift 2
+    local pkgs=("$@")
+    case "$pkg_mgr" in
+        pacman)
+            if [ "$yes_flag" -eq 1 ]; then
+                printf 'sudo pacman -S --needed --noconfirm %s' "${pkgs[*]}"
+            else
+                printf 'sudo pacman -S --needed %s' "${pkgs[*]}"
+            fi
+            ;;
+        dnf)
+            if [ "$yes_flag" -eq 1 ]; then
+                printf 'sudo dnf install -y %s' "${pkgs[*]}"
+            else
+                printf 'sudo dnf install %s' "${pkgs[*]}"
+            fi
+            ;;
+        rpm-ostree)
+            printf 'rpm-ostree install %s' "${pkgs[*]}"
+            ;;
+        apt-get)
+            if [ "$yes_flag" -eq 1 ]; then
+                printf 'sudo apt-get update && sudo apt-get install -y %s' "${pkgs[*]}"
+            else
+                printf 'sudo apt-get update && sudo apt-get install %s' "${pkgs[*]}"
+            fi
+            ;;
+        zypper)
+            if [ "$yes_flag" -eq 1 ]; then
+                printf 'sudo zypper install -y %s' "${pkgs[*]}"
+            else
+                printf 'sudo zypper install %s' "${pkgs[*]}"
+            fi
+            ;;
+        xbps-install)
+            if [ "$yes_flag" -eq 1 ]; then
+                printf 'sudo xbps-install -Sy %s' "${pkgs[*]}"
+            else
+                printf 'sudo xbps-install -S %s' "${pkgs[*]}"
+            fi
+            ;;
+        apk)
+            printf 'sudo apk add %s' "${pkgs[*]}"
+            ;;
+        emerge)
+            printf 'sudo emerge --ask %s' "${pkgs[*]}"
+            ;;
+        *)
+            printf ''
+            ;;
+    esac
+}
+
+aigirl_print_manual_hints() {
+    echo "Установите зависимости вручную для вашего дистрибутива:" >&2
+    echo "  Arch Linux:    sudo pacman -S --needed qt6-base layer-shell-qt sqlite libxcb xcb-util-cursor wayland dbus libglvnd pipewire-audio" >&2
+    echo "  Fedora:        sudo dnf install qt6-qtbase qt6-qtbase-gui qt6-qtwayland layer-shell-qt sqlite-libs libxcb xcb-util-cursor wayland-client dbus-libs libglvnd-glx libglvnd-opengl pipewire-utils" >&2
+    echo "  Debian/Ubuntu: sudo apt-get install libqt6widgets6t64 libqt6network6t64 libqt6dbus6t64 qt6-qpa-plugins qt6-wayland liblayershellqtinterface6 layer-shell-qt libsqlite3-0 libxcb1 libxcb-randr0 libxcb-shape0 libxcb-cursor0 libwayland-client0 libdbus-1-3 libglx0 libopengl0 pipewire-bin" >&2
+    echo "                 (на Ubuntu 22.04 / Debian 12 используйте пакеты без суффикса t64)" >&2
+    echo "  openSUSE:      sudo zypper install libQt6Core6 libQt6Gui6 libQt6Widgets6 libQt6Network6 libQt6DBus6 qt6-wayland layer-shell-qt6 libsqlite3-0 libxcb1 libxcb-randr0 libxcb-shape0 libxcb-cursor0 libwayland-client0 libdbus-1-3 libGLX0 libOpenGL0 pipewire-tools" >&2
+    echo "  Void Linux:    sudo xbps-install -S qt6-base qt6-wayland layer-shell-qt sqlite libxcb xcb-util-cursor wayland dbus libglvnd pipewire" >&2
+    echo "  Alpine Linux:  sudo apk add qt6-qtbase qt6-qtbase-x11 qt6-qtwayland layer-shell-qt sqlite-libs libxcb xcb-util-cursor wayland-libs-client dbus-libs mesa-gl pipewire-tools" >&2
+    echo "  Gentoo:        sudo emerge dev-qt/qtbase:6 dev-qt/qtwayland:6 kde-plasma/layer-shell-qt dev-db/sqlite x11-libs/libxcb dev-libs/wayland sys-apps/dbus" >&2
+    echo "  NixOS:         добавьте qt6.qtbase, qt6.qtwayland, kdePackages.layer-shell-qt, sqlite, xorg.libxcb, wayland, dbus в окружение/конфигурацию" >&2
+}
+
+aigirl_run_pkg_install() {
+    local pkg_mgr="$1"
+    local yes_flag="$2"
+    shift 2
+    local pkgs=("$@")
+    [ "${#pkgs[@]}" -eq 0 ] && return 0
+
+    local elevate=()
+    if [ "$(id -u)" -ne 0 ]; then
+        if command -v sudo >/dev/null 2>&1; then
+            elevate=(sudo)
+        elif command -v doas >/dev/null 2>&1; then
+            elevate=(doas)
+        else
+            echo "Ошибка: нужны права root (sudo или doas не найдены)." >&2
+            echo "Выполните вручную: $(aigirl_format_install_cmd "$pkg_mgr" "$yes_flag" "${pkgs[@]}")" >&2
+            return 1
+        fi
+    fi
+
+    case "$pkg_mgr" in
+        pacman)
+            local args=(-S --needed)
+            [ "$yes_flag" -eq 1 ] && args+=(--noconfirm)
+            "${elevate[@]+"${elevate[@]}"}" pacman "${args[@]}" "${pkgs[@]}"
+            ;;
+        dnf)
+            local args=(install)
+            [ "$yes_flag" -eq 1 ] && args+=(-y)
+            "${elevate[@]+"${elevate[@]}"}" dnf "${args[@]}" "${pkgs[@]}"
+            ;;
+        apt-get)
+            "${elevate[@]+"${elevate[@]}"}" apt-get update
+            # Re-map runtime packages if cache was previously empty (only when missing list is present).
+            if [ "${#AIGIRL_MISSING_LIBS[@]}" -gt 0 ] || [ "${#AIGIRL_MISSING_PLUGINS[@]}" -gt 0 ] || [ "${#AIGIRL_MISSING_OPTIONAL[@]}" -gt 0 ]; then
+                aigirl_map_runtime_packages "$AIGIRL_DISTRO_FAMILY"
+                pkgs=("${AIGIRL_MAPPED_PKGS[@]+"${AIGIRL_MAPPED_PKGS[@]}"}" "${AIGIRL_MAPPED_OPT_PKGS[@]+"${AIGIRL_MAPPED_OPT_PKGS[@]}"}")
+            fi
+            local args=(install)
+            [ "$yes_flag" -eq 1 ] && args+=(-y)
+            "${elevate[@]+"${elevate[@]}"}" apt-get "${args[@]}" "${pkgs[@]}"
+            ;;
+        zypper)
+            local args=(install)
+            [ "$yes_flag" -eq 1 ] && args+=(-y)
+            "${elevate[@]+"${elevate[@]}"}" zypper "${args[@]}" "${pkgs[@]}"
+            ;;
+        xbps-install)
+            local args=(-S)
+            [ "$yes_flag" -eq 1 ] && args+=(-y)
+            "${elevate[@]+"${elevate[@]}"}" xbps-install "${args[@]}" "${pkgs[@]}"
+            ;;
+        apk)
+            "${elevate[@]+"${elevate[@]}"}" apk add "${pkgs[@]}"
+            ;;
+        *)
+            echo "Автоустановка для пакетного менеджера '$pkg_mgr' не поддерживается." >&2
+            return 1
+            ;;
+    esac
+}
+
+aigirl_prompt_yes_no() {
+    local prompt="$1"
+    local default="${2:-Y}"
+    [ -t 0 ] || return 1
+    local answer=""
+    read -r -p "$prompt" answer || return 1
+    answer="${answer,,}"
+    if [ -z "$answer" ]; then
+        [ "$default" = "Y" ]
+        return
+    fi
+    case "$answer" in
+        y|yes|д|да) return 0 ;;
+        *) return 1 ;;
+    esac
+}
+
+aigirl_format_opt_label() {
+    local item="$1"
+    case "$item" in
+        audio) printf 'звук (pw-play / paplay)' ;;
+        launcher:*) printf 'лаунчер %s' "${item#launcher:}" ;;
+        *) printf '%s' "$item" ;;
+    esac
+}
+
+aigirl_ensure_runtime_deps() {
+    local bin_dir="$1"
+    local launcher_pref="${2:-all}"
+    local yes_flag="${3:-0}"
+    local no_install="${4:-0}"
+    local check_only="${5:-0}"
+
+    aigirl_detect_distro
+    echo "==> Определение системы: ${AIGIRL_DISTRO_NAME} (семейство: ${AIGIRL_DISTRO_FAMILY}, пакетный менеджер: ${AIGIRL_PKG_MGR})"
+
+    if [ "$AIGIRL_IS_MUSL" -eq 1 ]; then
+        echo "ВНИМАНИЕ: обнаружена musl libc (${AIGIRL_DISTRO_NAME}). Предсобранные glibc-бинарники могут не запуститься без gcompat или пересборки из исходников." >&2
+    fi
+
+    echo "==> Проверка системных зависимостей..."
+    aigirl_collect_missing_runtime_deps "$bin_dir" "$launcher_pref"
+
+    local req_count=$(( ${#AIGIRL_MISSING_LIBS[@]} + ${#AIGIRL_MISSING_PLUGINS[@]} ))
+    local opt_count=${#AIGIRL_MISSING_OPTIONAL[@]}
+
+    if [ "$req_count" -eq 0 ] && [ "$opt_count" -eq 0 ]; then
+        echo "  [OK] Все системные библиотеки, плагины Qt6 и аудио-компоненты установлены."
+        return 0
+    fi
+
+    if [ "$req_count" -gt 0 ]; then
+        echo "  [!] Отсутствуют обязательные компоненты:"
+        local lib plug
+        for lib in "${AIGIRL_MISSING_LIBS[@]+"${AIGIRL_MISSING_LIBS[@]}"}"; do
+            echo "      - библиотека: $lib"
+        done
+        for plug in "${AIGIRL_MISSING_PLUGINS[@]+"${AIGIRL_MISSING_PLUGINS[@]}"}"; do
+            echo "      - плагин Qt6: $plug"
+        done
+    fi
+
+    if [ "$opt_count" -gt 0 ]; then
+        echo "  [i] Отсутствуют рекомендуемые компоненты:"
+        local opt
+        for opt in "${AIGIRL_MISSING_OPTIONAL[@]+"${AIGIRL_MISSING_OPTIONAL[@]}"}"; do
+            echo "      - $(aigirl_format_opt_label "$opt")"
+        done
+    fi
+
+    aigirl_map_runtime_packages "$AIGIRL_DISTRO_FAMILY"
+    local all_pkgs=("${AIGIRL_MAPPED_PKGS[@]+"${AIGIRL_MAPPED_PKGS[@]}"}" "${AIGIRL_MAPPED_OPT_PKGS[@]+"${AIGIRL_MAPPED_OPT_PKGS[@]}"}")
+
+    # Deduplicate combined package list.
+    local unique_pkgs=()
+    local p
+    for p in "${all_pkgs[@]+"${all_pkgs[@]}"}"; do
+        aigirl_arr_add_unique unique_pkgs "$p"
+    done
+
+    if [ "$check_only" -eq 1 ]; then
+        if [ "${#unique_pkgs[@]}" -gt 0 ]; then
+            local cmd_hint
+            cmd_hint=$(aigirl_format_install_cmd "$AIGIRL_PKG_MGR" "$yes_flag" "${unique_pkgs[@]}")
+            [ -n "$cmd_hint" ] && echo "  Команда установки: $cmd_hint"
+        else
+            aigirl_print_manual_hints
+        fi
+        [ "$req_count" -eq 0 ]
+        return
+    fi
+
+    if [ "$no_install" -eq 1 ]; then
+        if [ "${#unique_pkgs[@]}" -gt 0 ]; then
+            local cmd_hint
+            cmd_hint=$(aigirl_format_install_cmd "$AIGIRL_PKG_MGR" "$yes_flag" "${unique_pkgs[@]}")
+            [ -n "$cmd_hint" ] && echo "  Установите позже: $cmd_hint"
+        else
+            aigirl_print_manual_hints
+        fi
+        return 0
+    fi
+
+    case "$AIGIRL_PKG_MGR" in
+        rpm-ostree|emerge|nix|unknown)
+            if [ "${#unique_pkgs[@]}" -gt 0 ]; then
+                echo "  Автоматическая установка для ${AIGIRL_DISTRO_NAME} (${AIGIRL_PKG_MGR}) не выполняется автоматически." >&2
+                echo "  Выполните: $(aigirl_format_install_cmd "$AIGIRL_PKG_MGR" 0 "${unique_pkgs[@]}")" >&2
+            else
+                aigirl_print_manual_hints
+            fi
+            [ "$req_count" -eq 0 ] && return 0
+            return 1
+            ;;
+    esac
+
+    if [ "${#unique_pkgs[@]}" -eq 0 ]; then
+        aigirl_print_manual_hints
+        [ "$req_count" -eq 0 ] && return 0
+        return 1
+    fi
+
+    local install_cmd
+    install_cmd=$(aigirl_format_install_cmd "$AIGIRL_PKG_MGR" "$yes_flag" "${unique_pkgs[@]}")
+    echo "  Пакеты для установки (${AIGIRL_DISTRO_NAME}): ${unique_pkgs[*]}"
+    echo "  Команда: $install_cmd"
+
+    local do_install=0
+    if [ "$yes_flag" -eq 1 ]; then
+        do_install=1
+    elif [ -t 0 ]; then
+        if aigirl_prompt_yes_no "Установить недостающие пакеты сейчас? [Y/n]: " "Y"; then
+            do_install=1
+        fi
+    else
+        echo "ВНИМАНИЕ: неинтерактивный режим без --yes — автоустановка пропущена." >&2
+        echo "  Запустите с --yes или выполните команду выше вручную." >&2
+        [ "$req_count" -eq 0 ] && return 0
+        return 1
+    fi
+
+    if [ "$do_install" -eq 0 ]; then
+        if [ "$req_count" -gt 0 ]; then
+            echo "Установка пропущена пользователем. Для работы AIGirl сначала установите недостающие пакеты (или запустите с --skip-deps)." >&2
+            return 1
+        fi
+        return 0
+    fi
+
+    echo "==> Установка недостающих зависимостей..."
+    if ! aigirl_run_pkg_install "$AIGIRL_PKG_MGR" "$yes_flag" "${unique_pkgs[@]}"; then
+        echo "Ошибка: не удалось установить часть зависимостей." >&2
+        [ "$req_count" -eq 0 ] && return 0
+        return 1
+    fi
+
+    echo "==> Повторная проверка зависимостей..."
+    aigirl_collect_missing_runtime_deps "$bin_dir" "$launcher_pref"
+    local still_req=$(( ${#AIGIRL_MISSING_LIBS[@]} + ${#AIGIRL_MISSING_PLUGINS[@]} ))
+    if [ "$still_req" -eq 0 ]; then
+        echo "  [OK] Все обязательные зависимости успешно установлены."
+        return 0
+    fi
+
+    echo "ВНИМАНИЕ: после установки всё ещё отсутствуют компоненты:" >&2
+    local rem
+    for rem in "${AIGIRL_MISSING_LIBS[@]+"${AIGIRL_MISSING_LIBS[@]}"}" "${AIGIRL_MISSING_PLUGINS[@]+"${AIGIRL_MISSING_PLUGINS[@]}"}"; do
+        echo "  - $rem" >&2
+    done
+    aigirl_print_manual_hints
+    return 1
+}
+
+aigirl_ensure_build_deps() {
+    local yes_flag="${1:-0}"
+    local no_install="${2:-0}"
+    local check_only="${3:-0}"
+
+    aigirl_detect_distro
+    echo "==> Определение системы: ${AIGIRL_DISTRO_NAME} (семейство: ${AIGIRL_DISTRO_FAMILY}, пакетный менеджер: ${AIGIRL_PKG_MGR})"
+
+    local missing_tools=()
+    command -v cmake >/dev/null 2>&1 || missing_tools+=("cmake")
+    command -v ninja >/dev/null 2>&1 || missing_tools+=("ninja")
+    if ! command -v pkg-config >/dev/null 2>&1 && ! command -v pkgconf >/dev/null 2>&1; then
+        missing_tools+=("pkg-config")
+    fi
+    if ! command -v g++ >/dev/null 2>&1 && ! command -v clang++ >/dev/null 2>&1; then
+        missing_tools+=("g++/clang++")
+    fi
+
+    local pkg_list_str
+    pkg_list_str=$(aigirl_build_packages_for_family "$AIGIRL_DISTRO_FAMILY")
+    if [ -z "$pkg_list_str" ]; then
+        echo "Установите зависимости сборки вручную: cmake, ninja, pkg-config, C++20 compiler, Qt6 (Core/Gui/Widgets/Network/DBus), LayerShellQt, SQLite3, nlohmann/json, libxcb, wayland-client, dbus-1." >&2
+        [ "${#missing_tools[@]}" -eq 0 ]
+        return
+    fi
+
+    local pkgs=()
+    read -r -a pkgs <<< "$pkg_list_str"
+
+    if [ "${#missing_tools[@]}" -gt 0 ]; then
+        echo "  [!] Не найдены утилиты сборки: ${missing_tools[*]}"
+    else
+        echo "  [OK] Базовые утилиты сборки найдены (cmake, ninja, pkg-config, C++ compiler)."
+    fi
+
+    local cmd_hint
+    cmd_hint=$(aigirl_format_install_cmd "$AIGIRL_PKG_MGR" "$yes_flag" "${pkgs[@]}")
+    echo "  Пакеты сборки (${AIGIRL_DISTRO_NAME}): ${pkgs[*]}"
+    echo "  Команда: $cmd_hint"
+
+    if [ "$check_only" -eq 1 ]; then
+        [ "${#missing_tools[@]}" -eq 0 ]
+        return
+    fi
+    if [ "$no_install" -eq 1 ]; then
+        return 0
+    fi
+
+    local do_install=0
+    if [ "$yes_flag" -eq 1 ]; then
+        do_install=1
+    elif [ -t 0 ]; then
+        if aigirl_prompt_yes_no "Установить/проверить пакеты для сборки сейчас? [Y/n]: " "Y"; then
+            do_install=1
+        fi
+    else
+        echo "ВНИМАНИЕ: неинтерактивный режим без --yes — автоустановка пропущена." >&2
+        return 1
+    fi
+
+    if [ "$do_install" -eq 1 ]; then
+        aigirl_run_pkg_install "$AIGIRL_PKG_MGR" "$yes_flag" "${pkgs[@]}"
+    fi
+}
+
+aigirl_deps_main() {
+    local script_dir bin_dir launcher_pref="all" mode="runtime"
+    local yes_flag=0 no_install=0 check_only=0
+    script_dir=$(cd -- "$(dirname -- "$(readlink -f -- "$0")")" && pwd)
+    bin_dir="$script_dir/../bin"
+
+    while [ $# -gt 0 ]; do
+        case "$1" in
+            --bin-dir)
+                shift
+                bin_dir="${1:-$bin_dir}"
+                ;;
+            --launcher)
+                shift
+                launcher_pref="${1:-all}"
+                ;;
+            --build)
+                mode="build"
+                ;;
+            -y|--yes)
+                yes_flag=1
+                ;;
+            --check-only|--check-deps)
+                check_only=1
+                ;;
+            --no-install|--no-install-deps)
+                no_install=1
+                ;;
+            -h|--help)
+                cat <<'EOF'
+Проверка и установка зависимостей AIGirl (с автоопределением дистрибутива Linux)
+
+Использование:
+  ./install-deps [ПАРАМЕТРЫ]
+
+Параметры:
+  --bin-dir <ДИРЕКТОРИЯ>             Каталог с бинарниками (по умолчанию: ../bin)
+  --launcher <all|rofi|wofi|fuzzel>  Проверить наличие указанного лаунчера
+  --build                            Проверить/установить пакеты для сборки из исходников
+  -y, --yes                          Установить недостающие пакеты без подтверждения
+  --check-only, --check-deps         Только проверить, ничего не устанавливать
+  --no-install, --no-install-deps    Показать команду установки, не запускать пакетный менеджер
+  -h, --help                         Показать эту справку
+EOF
+                exit 0
+                ;;
+            *)
+                echo "Неизвестный параметр: $1" >&2
+                exit 1
+                ;;
+        esac
+        shift
+    done
+
+    if [ "$mode" = "build" ]; then
+        aigirl_ensure_build_deps "$yes_flag" "$no_install" "$check_only"
+    else
+        aigirl_ensure_runtime_deps "$bin_dir" "$launcher_pref" "$yes_flag" "$no_install" "$check_only"
+    fi
+}
+
+if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+    aigirl_deps_main "$@"
+fi
